@@ -233,10 +233,14 @@ class Database:
 
     def shot(self, shot_id: int) -> Shot:
         row = self.conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+        if not row:
+            raise ValueError("Shot not found")
         return Shot(**dict(row))
 
     def scene(self, scene_id: int) -> Scene:
         row = self.conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+        if not row:
+            raise ValueError("Scene not found")
         return Scene(**dict(row))
 
     def create_scene(self) -> Scene:
@@ -391,6 +395,8 @@ class Database:
 
     def take(self, take_id: int) -> Take:
         row = self.conn.execute("SELECT * FROM takes WHERE id = ?", (take_id,)).fetchone()
+        if not row:
+            raise ValueError("Take not found")
         return Take(**dict(row))
 
     def change_review(self, take_id, field, value, expected):
