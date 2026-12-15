@@ -2,6 +2,10 @@
 
 ShotRack is a local Windows desktop app for managing AI-generated image, video, and audio takes.
 
+## Feature requests
+
+Planned ideas are tracked in [FEATURE_REQUESTS.md](FEATURE_REQUESTS.md).
+
 ## MVP scope
 
 - One local project open at a time.
