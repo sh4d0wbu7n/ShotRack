@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from dataclasses import dataclass, field
 
-from .storage import Changes, file_change, managed, take_paths
+from .storage import file_change, managed, take_paths
 
 from PIL import Image, ImageDraw
 
@@ -190,6 +190,11 @@ def rename_selection(db, root, scene, shot, number, description, shot_number, sh
             _rebuild(db, root, db.shot(shot.id), number, change)
 
 
+def _check_version(db, expected_version):
+    if expected_version is not None and db.data_version != expected_version:
+        raise ValueError("Project changed during confirmation. Review the current selection and retry.")
+
+
 def _discard(root, takes, change):
     for take in takes:
         for path in take_paths(root, take, required=False):
@@ -197,24 +202,29 @@ def _discard(root, takes, change):
                 change.discard(path)
 
 
-def delete_take_files_and_record(db: Database, root: Path, take: Take) -> None:
+def delete_take_files_and_record(db: Database, root: Path, take: Take, *, expected_version=None) -> None:
     with file_change(db, root) as change:
+        _check_version(db, expected_version)
         if db.take(take.id) != take:
             raise ValueError("Take changed externally")
         _discard(root, [take], change)
         db.delete_take(take.id)
 
 
-def delete_shot_files_and_record(db: Database, root: Path, shot: Shot, scene_number: int) -> None:
+def delete_shot_files_and_record(db: Database, root: Path, shot: Shot, scene_number: int,
+                                 *, expected_version=None) -> None:
     with file_change(db, root) as change:
+        _check_version(db, expected_version)
         if db.shot(shot.id) != shot or db.scene(shot.scene_id).number != scene_number:
             raise ValueError("Shot changed externally")
         _discard(root, db.takes_for_shot(shot.id, include_binned=True), change)
         db.delete_shot(shot.id)
 
 
-def delete_scene_files_and_record(db: Database, root: Path, scene_id: int, expected=None) -> None:
+def delete_scene_files_and_record(db: Database, root: Path, scene_id: int, expected=None,
+                                  *, expected_version=None) -> None:
     with file_change(db, root) as change:
+        _check_version(db, expected_version)
         if expected and db.scene(scene_id) != expected:
             raise ValueError("Scene changed externally")
         _discard(root, db.takes_for_scene(scene_id, include_binned=True), change)

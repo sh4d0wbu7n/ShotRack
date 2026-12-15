@@ -1,9 +1,18 @@
-# ShotRack status
+# ShotRack 0.2.0
 
-Branch `codex/shotrack-0.2.0` starts from v0.0.8 (f5bbcbc). The Codex request is [#6](https://github.com/sh4d0wbu7n/ShotRack/issues/6). No merge or release authorized.
+Development branch `codex/shotrack-0.2.0` from v0.0.8 (f5bbcbc), tracked by [draft PR #7](https://github.com/sh4d0wbu7n/ShotRack/pull/7) and [request #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6). The milestones below are delivered together on this branch. No merge or release authorized.
 
-- Baseline saved. Old packages, disposable media fixtures and build outputs removed. Local .venv and user preferences preserved.
-- [Draft PR #7](https://github.com/sh4d0wbu7n/ShotRack/pull/7). File compensation, protected paths, grouped exports, UI isolation, optimistic edits, change polling and batch import implemented. 24 tests passing including real Windows file locks. With 500 takes rating, asset refresh and full refresh needed 2, 1 and 11 SELECTs.
-- CLI, MCP stdio and restricted HTTPS implemented. Eight automation tests pass, including the real SDK, TLS loopback and concurrent writers. VM demo under ignored .local/vm, server off. Guest not yet tested.
-- Next: finish thumbnail loading, packaging, operational docs and final validation.
-- The user will run the guest-side Hyper-V check. Do not configure Hyper-V or Windows Firewall. Generation pipelines are out of scope.
+| Planned milestone | Implemented |
+| --- | --- |
+| 0.0.9 | Compensating file operations, protected paths, grouped exports, isolated GUI state and drafts |
+| 0.1.0 | Headless JSON commands, SQLite read-only access and diagnostics |
+| 0.1.1 | Read-only MCP via stdio and restricted HTTPS |
+| 0.1.2 | Project-scoped opt-in writes, import inbox, conflict detection, automatic refresh |
+| 0.2.0 | Batch shots and media import, background export, thumbnail loading on demand, SQL improvements |
+
+## Validation and handoff
+
+- 2026-12-15 on Windows, repository .venv with Python 3.12. All 36 tests passed including 0.0.7 projects, actual Windows locks, concurrent writers, refused delete on concurrent import, Qt workers, SDK stdio and TLS loopback. Rating, asset refresh and full refresh needed 2, 1 and 11 SELECTs for a 500-take fixture.
+- [CLI and project access](docs/CODEX.md). The GUI package is independent of the optional MCP installation. The VM demo is isolated under ignored `.local/vm` in the working checkout, with the service off by default. Keep the token and private key out of Git and logs.
+- **Next** — the user runs the [Hyper-V manual check](docs/HYPER-V.md). Record the outcome and any firewall or certificate issues before release. Do not configure Hyper-V, global Codex settings or Windows Firewall on their behalf without a new instruction.
+- On unexpected termination, inspect `.shotrack-work` and diagnostics before editing. Interrupted operations need manual reconciliation. Generation pipeline integrations remain out of scope.

@@ -1,12 +1,16 @@
-# ShotRack 0.0.8
+# ShotRack 0.2.0
 
 ShotRack is a local Windows desktop app for managing AI-generated image, video, and audio takes.
 
-## Feature requests
+## Changes in 0.2.0
 
-Planned ideas are tracked in [FEATURE_REQUESTS.md](FEATURE_REQUESTS.md).
+- Managed media moves and SQLite changes roll back together on handled errors. Only registered assets are removed. Check the [recovery notes](docs/CODEX.md) before cleaning interrupted operations.
+- Open Project requires an existing project. Use New Project to create one. Older three-digit scene names remain compatible.
+- Multiple files import as one batch. Exactly one video and one PNG still form a single take. Review updates and linked exports respect conflicts. Export runs in the background and reports missing assets.
+- Scene and shot editors, preview, model edits and per-take comment drafts follow the current selection. The app polls for external database commits every 1.5 seconds and checks for conflicting edits.
+- The CLI and optional MCP server share headless project commands. Read [Codex and CLI](docs/CODEX.md) and [Hyper-V demo](docs/HYPER-V.md). The [roadmap](STATUS.md) tracks development. Generation pipeline integrations remain separate.
 
-## MVP scope
+## Desktop workflow
 
 - One local project open at a time.
 - Scene / shot / take structure.
@@ -25,15 +29,14 @@ Planned ideas are tracked in [FEATURE_REQUESTS.md](FEATURE_REQUESTS.md).
 
 ## Setup
 
-Create a venv and install dependencies:
+Use Python 3.12 or later and PowerShell from the checkout. The default base interpreter is `C:\venv\python3_12_10\python.exe`. Override with `-Python` if needed.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install --no-cache-dir -r requirements.txt
+.\setup_shotrack.ps1
+.\run_shotrack.ps1
 ```
 
-If `python` is not on PATH, replace `python` with the full path to your Python 3.13 executable.
+Add `-WithMcp` to install optional MCP and TLS dependencies. Add `-WithBuild` for the portable build. Both use the local `.venv`. The desktop launcher is `START_SHOTRACK.cmd`.
 
 ## PureRef integration
 
@@ -65,13 +68,13 @@ the [PureRef license agreement](https://www.pureref.com/license.php).
 The portable app is written to:
 
 ```text
-dist/ShotRack-0.0.8/
+dist/ShotRack-0.2.0/
 ```
 
-Run `ShotRack-0.0.8.exe` and keep its `_internal` sidecar folder beside it.
+Run `ShotRack-0.2.0.exe` and keep its `_internal` sidecar folder beside it.
 Only the small launcher is frozen; the application Python files remain in
 `_internal/app/shotrack/`. No single-file executable is built. The script also
-creates `dist/ShotRack-0.0.8-windows-portable.zip`. Build dependencies, temporary
+creates `dist/ShotRack-0.2.0-windows-portable.zip`. The portable package targets the GUI. CLI and MCP use the source checkout. Build dependencies, temporary
 files, and output stay inside the repository folder.
 
 ## Changes in 0.0.8

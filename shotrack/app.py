@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from functools import lru_cache
 import subprocess
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QMimeData, QThread, QTimer, QUrl, Qt, QSize, Slot
-from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QKeySequence, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -57,6 +56,7 @@ from .media import (
 )
 from . import __version__
 from .workers import MediaWorker
+from .thumbnails import THUMB, ThumbnailDelegate
 from .settings import load_last_project, save_last_project
 from .utils import project_path, quoted_path, scene_code, shot_code, snake_case
 
@@ -77,6 +77,7 @@ class TakeList(QListWidget):
         self.setResizeMode(QListWidget.Adjust)
         self.setMovement(QListWidget.Static)
         self.setSpacing(10)
+        self.setItemDelegate(ThumbnailDelegate(self, window, (196, 198)))
 
     def dragEnterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if event.mimeData().hasUrls():
@@ -104,7 +105,7 @@ class TakeList(QListWidget):
             take_id = item.data(Qt.UserRole)
             take = self.window.db.take(take_id) if self.window.db else None
             if take:
-                media = project_path(self.window.project_root_path(), take.media_path)
+                media = self.window.display_path(take.media_path)
                 if media and media.exists():
                     urls.append(QUrl.fromLocalFile(str(media)))
         if not urls:
@@ -126,6 +127,7 @@ class PureRefAssetList(QListWidget):
         self.setResizeMode(QListWidget.Adjust)
         self.setMovement(QListWidget.Static)
         self.setSpacing(6)
+        self.setItemDelegate(ThumbnailDelegate(self, window, (148, 122)))
 
 class ImportMetadataDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -878,7 +880,7 @@ class MainWindow(QMainWindow):
 
     def load_project(self, root: Path, *, existing: bool = False) -> None:
         if self._import_thread is not None:
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             return
         root = root.resolve()
         try:
@@ -886,9 +888,8 @@ class MainWindow(QMainWindow):
             new_db = Database(path, existing=existing)
             try:
                 ensure_project_dirs(root)
-                for take in new_db.project_takes(True):
-                    for name in (take.media_path, take.thumbnail_path, take.sidecar_path):
-                        project_path(root, name)
+                work = project_path(root, ".shotrack-work")
+                pending = work.is_dir() and any(work.iterdir())
             except Exception:
                 new_db.close()
                 raise
@@ -910,6 +911,8 @@ class MainWindow(QMainWindow):
         self.project_root = root
         self.db = new_db
         self._version = new_db.data_version
+        if pending:
+            self.statusBar().showMessage("Media work in progress or interrupted. Check diagnose before editing.")
         try:
             save_last_project(root)
         except OSError as exc:
@@ -969,14 +972,14 @@ class MainWindow(QMainWindow):
             self.tree.clear()
             if not self.db:
                 return
-            for scene in self.db.scenes():
+            for scene, shots in self.db.scene_tree():
                 scene_label = scene_code(scene.number, self.db.scene_digits)
                 if scene.description:
                     scene_label = f"{scene_label}  {scene.description}"
                 scene_item = QTreeWidgetItem([scene_label])
                 scene_item.setData(0, Qt.UserRole, ("scene", scene.id))
                 self.tree.addTopLevelItem(scene_item)
-                for shot in self.db.shots_for_scene(scene.id):
+                for shot in shots:
                     label = f"{shot_code(shot.number)}  {shot.description}"
                     shot_item = QTreeWidgetItem([label])
                     shot_item.setData(0, Qt.UserRole, ("shot", shot.id))
@@ -998,9 +1001,7 @@ class MainWindow(QMainWindow):
         item.setBackground(QBrush(QColor("#1f7a3a" if approved else "#3a4658"))
                            if approved or count else QBrush())
         item.setForeground(QBrush(QColor("#ffffff")) if approved else QBrush())
-        thumb = project_path(self.project_root_path(), take.thumbnail_path)
-        if thumb and thumb.is_file():
-            item.setIcon(cached_icon(thumb, thumb.stat().st_mtime_ns, approved, bool(count), take.media_type))
+        item.setData(THUMB, (take.thumbnail_path, approved, bool(count), take.media_type))
 
     def refresh_takes(self) -> None:
         selected = self.current_take_id
@@ -1045,9 +1046,7 @@ class MainWindow(QMainWindow):
                 f"TK_{row['take_number']:03d}  {row['media_type'].upper()}"
             )
             item.setData(Qt.UserRole, row["id"])
-            thumb = project_path(self.project_root_path(), row["thumbnail_path"])
-            if thumb and thumb.is_file():
-                item.setIcon(cached_icon(thumb, thumb.stat().st_mtime_ns, False, False, row["media_type"]))
+            item.setData(THUMB, (row["thumbnail_path"], False, False, row["media_type"]))
             self.pureref_asset_list.addItem(item)
             if row["id"] == selected_id:
                 self.pureref_asset_list.setCurrentItem(item)
@@ -1179,7 +1178,7 @@ class MainWindow(QMainWindow):
         self.stars.setValue(take.stars)
         self.status.setCurrentText(take.status)
         self.model.setText(take.model if draft is None else draft)
-        media = project_path(self.project_root_path(), take.media_path)
+        media = self.display_path(take.media_path)
         if take.media_type in {"video", "audio"} and media and media.exists():
             self.preview_stack.setCurrentWidget(self.video_widget)
             self.player.setSource(QUrl.fromLocalFile(str(media)))
@@ -1193,7 +1192,7 @@ class MainWindow(QMainWindow):
         else:
             self.player.setSource(QUrl())
             self.preview_stack.setCurrentWidget(self.preview_label)
-            thumb = project_path(self.project_root_path(), take.thumbnail_path)
+            thumb = self.display_path(take.thumbnail_path)
             if thumb and thumb.exists():
                 pixmap = QPixmap(str(thumb)).scaled(
                     self.preview_label.width(),
@@ -1296,7 +1295,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Shot Selected", "Select a shot before importing.")
             return
         if self._import_thread is not None:
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             return
         missing = [str(path) for path in paths if not path.exists()]
         if missing:
@@ -1468,23 +1467,25 @@ class MainWindow(QMainWindow):
         if not self.db:
             return
         take = self.db.take(take_id)
-        self.open_path(project_path(self.project_root_path(), take.media_path))
+        self.open_path(self.display_path(take.media_path))
 
     def open_sidecar(self) -> None:
         take = self.current_take()
         if not take:
             return
         if take.sidecar_path:
-            self.open_folder_selecting(project_path(self.project_root_path(), take.sidecar_path))
+            self.open_folder_selecting(self.display_path(take.sidecar_path))
             return
         if take.media_type == "image":
-            self.open_folder_selecting(project_path(self.project_root_path(), take.media_path))
+            self.open_folder_selecting(self.display_path(take.media_path))
 
     def open_scene_folder(self) -> None:
         if not self.db or not self.current_scene_id:
             return
         scene = self.db.scene(self.current_scene_id)
-        folder = self.project_root_path() / "media" / scene_code(scene.number, self.db.scene_digits)
+        folder = self.display_path("media/" + scene_code(scene.number, self.db.scene_digits))
+        if not folder:
+            return
         folder.mkdir(parents=True, exist_ok=True)
         self.open_folder(folder)
 
@@ -1525,6 +1526,7 @@ class MainWindow(QMainWindow):
         take = self.current_take()
         if not self.db or not take:
             return
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Asset",
@@ -1534,9 +1536,9 @@ class MainWindow(QMainWindow):
             return
         try:
             self.stop_playback()
+            delete_take_files_and_record(self.db, self.project_root_path(), take, expected_version=version)
             self._shown_take = None
             self._drafts.pop(take.id, None)
-            delete_take_files_and_record(self.db, self.project_root_path(), take)
             self.current_take_id = None
             self.refresh_all()
         except Exception as exc:
@@ -1547,6 +1549,7 @@ class MainWindow(QMainWindow):
             return
         shot = self.db.shot(self.current_shot_id)
         scene = self.db.scene(shot.scene_id)
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Shot",
@@ -1556,9 +1559,20 @@ class MainWindow(QMainWindow):
             return
         try:
             self.stop_playback()
-            delete_shot_files_and_record(self.db, self.project_root_path(), shot, scene.number)
+            removed = self.db.takes_for_shot(shot.id, include_binned=True)
+            delete_shot_files_and_record(self.db, self.project_root_path(), shot, scene.number,
+                                         expected_version=version)
+            self._shown_take = None
+            for take in removed:
+                self._drafts.pop(take.id, None)
             self.current_shot_id = None
             self.current_take_id = None
+            if self.current_scene_id:
+                self.populate_scene_editor()
+            else:
+                self._edit_scene = self._edit_shot = None
+                self.scene_description.clear()
+                self.shot_description.clear()
             self.refresh_all()
         except Exception as exc:
             QMessageBox.critical(self, "Delete Failed", str(exc))
@@ -1567,6 +1581,7 @@ class MainWindow(QMainWindow):
         if not self.db or not self.current_scene_id:
             return
         scene = self.db.scene(self.current_scene_id)
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Scene",
@@ -1576,10 +1591,16 @@ class MainWindow(QMainWindow):
             return
         try:
             self.stop_playback()
-            delete_scene_files_and_record(self.db, self.project_root_path(), scene.id, scene)
-            self.current_scene_id = None
-            self.current_shot_id = None
-            self.current_take_id = None
+            removed = self.db.takes_for_scene(scene.id, include_binned=True)
+            delete_scene_files_and_record(self.db, self.project_root_path(), scene.id, scene,
+                                          expected_version=version)
+            self._shown_take = None
+            for take in removed:
+                self._drafts.pop(take.id, None)
+            self.current_scene_id = self.current_shot_id = self.current_take_id = None
+            self._edit_scene = self._edit_shot = None
+            self.scene_description.clear()
+            self.shot_description.clear()
             self.refresh_all()
         except Exception as exc:
             QMessageBox.critical(self, "Delete Failed", str(exc))
@@ -1648,7 +1669,7 @@ class MainWindow(QMainWindow):
         else:
             candidates.extend([take.sidecar_path, take.thumbnail_path])
         for relative_path in candidates:
-            path = project_path(self.project_root_path(), relative_path)
+            path = self.display_path(relative_path)
             if path and path.exists():
                 return path.resolve()
         return None
@@ -1753,6 +1774,13 @@ class MainWindow(QMainWindow):
             return None
         return self.db.take(self.current_take_id)
 
+    def display_path(self, name):
+        try:
+            return project_path(self.project_root_path(), name)
+        except (ValueError, OSError):
+            self.statusBar().showMessage("Invalid media path. Run diagnose.", 5000)
+            return None
+
     def project_root_path(self) -> Path:
         if not self.project_root:
             raise RuntimeError("No project is open.")
@@ -1760,7 +1788,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if self._import_thread is not None and self._import_thread.isRunning():
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             event.ignore()
             return
         self.stop_playback()
@@ -1781,7 +1809,7 @@ class MainWindow(QMainWindow):
         take = self.current_take()
         if not take:
             return None
-        media = project_path(self.project_root_path(), take.media_path)
+        media = self.display_path(take.media_path)
         if media and media.exists() and media.is_file():
             return media.resolve()
         return None
@@ -1868,78 +1896,16 @@ def asset_type_label(take: Take) -> str:
     return labels.get(take.media_type, take.media_type.upper() or "FILE")
 
 
-@lru_cache(maxsize=256)
-def cached_icon(path, mtime_ns, approved, comment, media_type):
-    return make_take_icon(path, approved, comment, media_type)
-
-
-def make_take_icon(thumb: Path, approved: bool, has_comment: bool, media_type: str) -> QIcon:
-    pixmap = QPixmap(str(thumb)).scaled(180, 104, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    canvas = QPixmap(180, 104)
-    canvas.fill(QColor("#20242b"))
-
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing)
-    x = (canvas.width() - pixmap.width()) // 2
-    y = (canvas.height() - pixmap.height()) // 2
-    painter.drawPixmap(x, y, pixmap)
-    badge_text, badge_color = asset_badge(media_type)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QBrush(QColor(badge_color)))
-    painter.drawRoundedRect(8, 8, 54, 20, 5, 5)
-    painter.setPen(QColor("#ffffff"))
-    font = painter.font()
-    font.setBold(True)
-    font.setPointSize(8)
-    painter.setFont(font)
-    painter.drawText(8, 8, 54, 20, Qt.AlignCenter, badge_text)
-    if approved:
-        pen = QPen(QColor("#27ae60"))
-        pen.setWidth(5)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRect(2, 2, canvas.width() - 5, canvas.height() - 5)
-    if has_comment:
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#ffd166")))
-        painter.drawEllipse(canvas.width() - 28, 8, 18, 18)
-        painter.setPen(QColor("#111418"))
-        painter.drawText(canvas.width() - 28, 8, 18, 18, Qt.AlignCenter, "C")
-    painter.end()
-    return QIcon(canvas)
-
-
-def placeholder_pixmap(media_type: str) -> QPixmap:
-    canvas = QPixmap(240, 135)
-    canvas.fill(QColor("#2b3038"))
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(QPen(QColor("#5b6472")))
-    painter.drawRect(0, 0, canvas.width() - 1, canvas.height() - 1)
-    painter.setPen(QColor("#f1f3f5"))
-    font = painter.font()
-    font.setBold(True)
-    font.setPointSize(18)
-    painter.setFont(font)
-    painter.drawText(canvas.rect(), Qt.AlignCenter, asset_badge(media_type)[0])
-    painter.end()
-    return canvas
-
-
-def asset_badge(media_type: str) -> tuple[str, str]:
-    badges = {
-        "audio": ("AUD", "#7864d8"),
-        "video": ("VID", "#2d80b3"),
-        "image": ("IMG", "#c46a27"),
-    }
-    return badges.get(media_type, ("FILE", "#69707a"))
-
-
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("ShotRack")
     app.setApplicationVersion(__version__)
     window = MainWindow()
+    if "--self-test" in sys.argv:
+        window.show()
+        app.processEvents()
+        window.close()
+        return 0
     last_project = load_last_project()
     if last_project:
         try:

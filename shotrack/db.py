@@ -225,6 +225,12 @@ class Database:
         rows = self.conn.execute("SELECT * FROM scenes ORDER BY number").fetchall()
         return [Scene(**dict(row)) for row in rows]
 
+    def scene_tree(self):
+        shots = {}
+        for row in self.conn.execute("SELECT * FROM shots ORDER BY scene_id, number"):
+            shots.setdefault(row["scene_id"], []).append(Shot(**dict(row)))
+        return [(scene, shots.get(scene.id, [])) for scene in self.scenes()]
+
     def shots_for_scene(self, scene_id: int) -> list[Shot]:
         rows = self.conn.execute(
             "SELECT * FROM shots WHERE scene_id = ? ORDER BY number", (scene_id,)

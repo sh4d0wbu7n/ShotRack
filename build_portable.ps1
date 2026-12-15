@@ -5,6 +5,11 @@ Set-Location $root
 $env:PYINSTALLER_CONFIG_DIR = Join-Path $root ".tmp\pyinstaller"
 $env:TEMP = Join-Path $root ".tmp"
 $env:TMP = $env:TEMP
+$env:VIRTUAL_ENV = Join-Path $root ".venv"
+$env:Path = (Join-Path $env:VIRTUAL_ENV "Scripts") + ";" + $env:Path
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PYTHONNOUSERSITE = '1'
+$env:PYTHONPYCACHEPREFIX = Join-Path $root '.tmp\bytecode'
 New-Item -ItemType Directory -Force $env:PYINSTALLER_CONFIG_DIR | Out-Null
 
 if (-not (Test-Path ".\.venv\Scripts\python.exe")) {
@@ -47,6 +52,9 @@ Get-ChildItem -LiteralPath (Join-Path $root "shotrack") -Filter "*.py" -File |
     --hidden-import dataclasses `
     --hidden-import datetime `
     --hidden-import json `
+    --hidden-import uuid `
+    --hidden-import contextlib `
+    --hidden-import functools `
     --hidden-import tempfile `
     --hidden-import shutil `
     --hidden-import subprocess `
@@ -66,7 +74,8 @@ foreach ($dll in Get-ChildItem -LiteralPath $sidecarRoot -File) {
     }
 }
 
-Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $versioned
+Copy-Item -LiteralPath (Join-Path $root "README.md"),(Join-Path $root "STATUS.md") -Destination $versioned
+Copy-Item -LiteralPath (Join-Path $root "docs") -Destination $versioned -Recurse
 foreach ($sourceFile in Get-ChildItem -LiteralPath (Join-Path $root "shotrack") -Filter "*.py" -File) {
     $packagedFile = Join-Path $sidecarRoot ("app\shotrack\" + $sourceFile.Name)
     if ((Get-FileHash -LiteralPath $sourceFile.FullName).Hash -ne (Get-FileHash -LiteralPath $packagedFile).Hash) {

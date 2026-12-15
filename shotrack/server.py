@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict
 
@@ -43,38 +44,40 @@ def build_server(projects, host="127.0.0.1", port=8765):
         except (sqlite3.Error, OSError):
             raise ValueError("Project unavailable, busy or missing files. Check the host.") from None
 
-    @server.tool()
+    read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+
+    @server.tool(annotations=read)
     def list_projects():
         """List configured projects and available permissions."""
         return [{"project": name, "write": entry.write, "import": bool(entry.write and entry.inbox)}
                 for name, entry in projects.items()]
 
-    @server.tool()
+    @server.tool(annotations=read)
     def list_scenes(project: str):
         """List scene numbers, IDs and descriptions."""
         return call(project, "list_scenes")
 
-    @server.tool()
+    @server.tool(annotations=read)
     def list_shots(project: str, scene: int):
         """List shots in the specified scene number."""
         return call(project, "list_shots", scene=scene)
 
-    @server.tool()
+    @server.tool(annotations=read)
     def list_takes(project: str, scene: int, shot: int):
         """List active takes for scene and shot numbers."""
         return call(project, "list_takes", scene=scene, shot=shot)
 
-    @server.tool()
+    @server.tool(annotations=read)
     def get_prompt(project: str, take_id: int):
         """Read model and prompt for a take ID."""
         return call(project, "get_prompt", take_id=take_id)
 
-    @server.tool()
+    @server.tool(annotations=read)
     def find_missing_media(project: str):
         """Report missing and invalid media references."""
         return call(project, "find_missing_media")
 
-    @server.tool()
+    @server.tool(annotations=read)
     def diagnose(project: str):
         """Check database integrity, references and incomplete operations."""
         return call(project, "diagnose")

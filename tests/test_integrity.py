@@ -152,6 +152,22 @@ class GuiTests(TempTests):
         self.assertFalse(list(other.iterdir()))
         self.assertEqual(self.w.project_root, self.project)
 
+    def test_concurrent_import_invalidates_delete_confirmation(self):
+        db = Database(self.project / "project.db")
+        self.addCleanup(db.close)
+
+        def confirm(*_):
+            import_take(db, self.project, self.shot, 1, [self.source()])
+            return QMessageBox.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=confirm), \
+                patch.object(QMessageBox, "critical") as error:
+            self.w.delete_current_shot()
+            error.assert_called_once()
+        self.assertEqual(len(db.project_takes()), 2)
+        for t in db.project_takes():
+            self.assertTrue((self.project / t.media_path).is_file())
+
     def test_external_changes(self):
         db = Database(self.project / "project.db")
         self.addCleanup(db.close)
@@ -166,6 +182,52 @@ class GuiTests(TempTests):
             self.w.stars.setValue(2)
             warn.assert_called_once()
         self.assertEqual(db.take(self.take.id).stars, 1)
+
+    def test_visible_thumbnails_render_and_reuse_cache(self):
+        from shotrack.thumbnails import cached_icon
+        cached_icon.cache_clear()
+        self.w.refresh_all()
+        self.assertEqual(cached_icon.cache_info().currsize, 0)
+        self.w.show()
+        self.app.processEvents()
+        self.w.take_list.grab()
+        self.w.workspace_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.w.pureref_asset_list.grab()
+        self.assertEqual(cached_icon.cache_info().currsize, 1)
+        self.assertGreater(cached_icon.cache_info().hits, 0)
+
+    def test_background_import_and_export_finish(self):
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtWidgets import QDialog
+        from shotrack.app import ImportMetadataDialog
+
+        def wait_for_worker():
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            self.w._import_thread.finished.connect(loop.quit)
+            timer.start(8000)
+            loop.exec()
+            timer.stop()
+            self.app.processEvents()
+            self.assertIsNone(self.w._import_thread)
+
+        with patch.object(ImportMetadataDialog, "exec", return_value=QDialog.Accepted), \
+                patch.object(QMessageBox, "critical") as error, \
+                patch.object(QMessageBox, "information") as info, \
+                patch.object(self.w, "choose_export_conflict_mode", return_value="rename"):
+            self.w.import_paths([self.source(), self.source()])
+            wait_for_worker()
+            self.assertTrue(self.w.status.isEnabled())
+            self.assertEqual(self.w.take_list.count(), 3)
+            self.w.status.setCurrentText("Approved")
+            self.w.export_approved()
+            wait_for_worker()
+            error.assert_not_called()
+            self.assertIn("Exported: 1", info.call_args.args[2])
+            self.assertEqual(len(list((self.project / "exports/approved").glob("*.png"))), 1)
 
     def test_query_count_constant(self):
         w = self.w

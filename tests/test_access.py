@@ -122,7 +122,11 @@ class McpTests(TempTests):
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
-                    tools = {t.name for t in (await session.list_tools()).tools}
+                    available = (await session.list_tools()).tools
+                    tools = {t.name for t in available}
+                    reads = {t.name for t in available if t.annotations and t.annotations.readOnlyHint}
+                    self.assertEqual(len(reads), 7)
+                    self.assertNotIn("create_shot", reads)
                     self.assertEqual("create_shot" in tools, writable)
                     self.assertFalse(any("delete" in name for name in tools))
                     self.assertTrue((await session.call_tool("list_scenes", {"project": "unknown"})).isError)
@@ -147,6 +151,25 @@ class McpTests(TempTests):
         self.assertTrue(projects["demo"].write)
         with self.assertRaises(PermissionError):
             execute(projects["other"], "create_shot", scene=1, description="No")
+
+    def test_guest_address_check(self):
+        from shotrack.server import build_server, protected_app
+        token = (self.kit / "token.txt").read_text()
+        server = build_server(registry(self.config), "192.168.250.1")
+        app = protected_app(server, token, "192.168.250.42")
+        replies = []
+
+        async def send(reply):
+            replies.append(reply)
+
+        for address, headers in [
+            ("192.168.250.99", [(b"authorization", ("Bearer " + token).encode())]),
+            ("192.168.250.42", []),
+        ]:
+            replies.clear()
+            asyncio.run(app({"type": "http", "client": (address, 12345),
+                             "headers": headers}, None, send))
+            self.assertEqual(replies[0]["status"], 401)
 
     def test_loopback_https_and_guest_script(self):
         import uvicorn
