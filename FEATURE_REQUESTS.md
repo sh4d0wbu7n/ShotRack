@@ -3,7 +3,7 @@
 ## Shots durch Codex ohne Computer-Use anlegen
 
 - Erfasst: 2026-10-08
-- Status in 0.2.0 – Codex Desktop in der Hyper-V-VM hat Shot 25 angelegt. Die Oberfläche auf dem Host hat den Shot automatisch angezeigt. Der Duplikattest aus der VM steht noch aus.
+- Status in 0.2.0 am 17.12.2026 – Codex Desktop in der Hyper-V-VM hat Shot 25 angelegt. Die Oberfläche auf dem Host hat den Shot automatisch angezeigt. ShotRack hat die erneute Anlage mit derselben Nummer abgelehnt. Die Prüfung auf dem Host bestätigte, dass Shot und Take unverändert blieben.
 - GitHub: [Issue #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6)
 
 ### Wunsch
