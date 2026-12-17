@@ -76,4 +76,20 @@ def relative_to_project(project_root: Path, path: Path | None) -> str | None:
 def project_path(project_root: Path, rel_path: str | None) -> Path | None:
     if not rel_path:
         return None
-    return project_root / Path(rel_path)
+    # Accept both separator styles but never drive-qualified paths, streams or aliases.
+    from pathlib import PureWindowsPath
+    relative = PureWindowsPath(rel_path)
+    if (relative.anchor or not relative.parts or any(
+        part == ".." or ":" in part or part.endswith((" ", "."))
+        for part in relative.parts
+    )):
+        raise ValueError("Invalid project-relative path")
+    base = project_root.resolve(strict=True)
+    target = base
+    for part in relative.parts:
+        target = target / part
+        if target.is_symlink() or target.is_junction():
+            raise ValueError("Project paths must not traverse links or junctions")
+    if not target.resolve().is_relative_to(base):
+        raise ValueError("Path leaves project")
+    return target

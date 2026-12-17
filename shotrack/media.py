@@ -3,6 +3,9 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from dataclasses import dataclass, field
+
+from .storage import file_change, managed, take_paths
 
 from PIL import Image, ImageDraw
 
@@ -26,7 +29,7 @@ THUMB_SIZE = (320, 180)
 
 def ensure_project_dirs(root: Path) -> None:
     for name in ["media", "thumbnails", "exports/approved", "bin"]:
-        (root / name).mkdir(parents=True, exist_ok=True)
+        project_path(root, name).mkdir(parents=True, exist_ok=True)
 
 
 def shot_folder(root: Path, scene_number: int, shot_number: int, scene_digits: int = 3) -> Path:
@@ -55,46 +58,47 @@ def import_take(
     model: str = "",
     prompt: str = "",
 ) -> Take:
-    ensure_project_dirs(root)
-    videos = [path for path in paths if is_video(path)]
-    pngs = [path for path in paths if is_png(path)]
-    if len(paths) == 2 and len(videos) == 1 and len(pngs) == 1:
-        media_source = videos[0]
-        sidecar_source = pngs[0]
+    return import_batch(db, root, shot, scene_number, [paths], model, prompt)[0]
+
+
+def import_batch(db, root, shot, scene_number, groups, model="", prompt=""):
+    if not groups:
+        raise ValueError("No media selected")
+    with file_change(db, root) as change:
+        if db.shot(shot.id) != shot or db.scene(shot.scene_id).number != scene_number:
+            raise ValueError("Shot changed. Refresh and retry.")
+        ensure_project_dirs(root)
+        return [_import(db, root, shot, scene_number, paths, model, prompt, change)
+                for paths in groups]
+
+
+def _import(db, root, shot, scene_number, paths, model, prompt, change):
+    if not all(p.is_file() and media_kind(p) != "file" for p in paths):
+        raise ValueError("Unsupported or missing media")
+    videos = [p for p in paths if is_video(p)]
+    pngs = [p for p in paths if is_png(p)]
+    if len(paths) == 2 and len(videos) == len(pngs) == 1:
+        source, sidecar = videos[0], pngs[0]
     elif len(paths) == 1:
-        media_source = paths[0]
-        sidecar_source = None
+        source, sidecar = paths[0], None
     else:
-        raise ValueError("Drag one media file, or one video plus one PNG workflow sidecar.")
-
-    take_number = db.next_take_number(shot.id)
-    base = base_take_name(scene_number, shot.number, shot.description, take_number, db.scene_digits)
-    destination_dir = shot_folder(root, scene_number, shot.number, db.scene_digits)
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    target = ensure_unique_path(destination_dir / f"{base}{media_source.suffix.lower()}")
-    shutil.copy2(media_source, target)
-
-    sidecar_target = None
-    if sidecar_source is not None:
-        sidecar_target = ensure_unique_path(destination_dir / f"{base}_workflow.png")
-        shutil.copy2(sidecar_source, sidecar_target)
-
-    thumb_dir = thumb_folder(root, scene_number, shot.number, db.scene_digits)
-    thumb_dir.mkdir(parents=True, exist_ok=True)
-    thumb_target = thumb_dir / f"{base}.jpg"
-    create_thumbnail(target, thumb_target)
-
-    return db.create_take(
-        shot_id=shot.id,
-        take_number=take_number,
-        media_type=media_kind(target),
-        original_name=media_source.name,
-        media_path=relative_to_project(root, target) or "",
-        sidecar_path=relative_to_project(root, sidecar_target),
-        thumbnail_path=relative_to_project(root, thumb_target) if thumb_target.exists() else None,
-        model=model,
-        prompt=prompt,
-    )
+        raise ValueError("Select one media file or a video plus PNG")
+    number = db.next_take_number(shot.id)
+    base = base_take_name(scene_number, shot.number, shot.description, number, db.scene_digits)
+    folder = managed(root, shot_folder(root, scene_number, shot.number, db.scene_digits))
+    thumbs = managed(root, thumb_folder(root, scene_number, shot.number, db.scene_digits))
+    target = ensure_unique_path(folder / (base + source.suffix.lower()))
+    workflow = ensure_unique_path(folder / (base + "_workflow.png")) if sidecar else None
+    thumb = ensure_unique_path(thumbs / (base + ".jpg"))
+    change.copy(source, target)
+    if sidecar:
+        change.copy(sidecar, workflow)
+    scratch = change.temporary(".jpg")
+    create_thumbnail(target, scratch)
+    change.move(scratch, thumb)
+    return db.create_take(shot.id, number, media_kind(target), source.name,
+                          relative_to_project(root, target), relative_to_project(root, workflow),
+                          relative_to_project(root, thumb), model, prompt)
 
 
 def create_thumbnail(media_path: Path, thumb_path: Path) -> None:
@@ -144,170 +148,159 @@ def draw_placeholder(thumb_path: Path, label: str, suffix: str) -> None:
     image.save(thumb_path, "JPEG", quality=88)
 
 
+def _new_paths(root, db, take, shot, scene_number, paths):
+    base = base_take_name(scene_number, shot.number, shot.description, take.take_number, db.scene_digits)
+    media = shot_folder(root, scene_number, shot.number, db.scene_digits)
+    thumbs = thumb_folder(root, scene_number, shot.number, db.scene_digits)
+    return [media / (base + paths[0].suffix.lower()),
+            media / (base + "_workflow.png") if paths[1] else None,
+            thumbs / (base + ".jpg") if paths[2] else None]
+
+
+def _move(db, root, change, take, old, new):
+    for src, dst in zip(old, new):
+        if src:
+            change.move(src, dst)
+    db.update_take_paths(take.id, *(relative_to_project(root, p) for p in new))
+
+
+def _rebuild(db, root, shot, scene_number, change):
+    for take in db.takes_for_shot(shot.id):
+        old = take_paths(root, take)
+        new = _new_paths(root, db, take, shot, scene_number, old)
+        if old != new:
+            _move(db, root, change, take, old, new)
+
+
 def rebuild_take_paths(db: Database, root: Path, shot: Shot, scene_number: int) -> None:
-    media_dir = shot_folder(root, scene_number, shot.number, db.scene_digits)
-    thumbs_dir = thumb_folder(root, scene_number, shot.number, db.scene_digits)
-    media_dir.mkdir(parents=True, exist_ok=True)
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-
-    for take in db.takes_for_shot(shot.id, include_binned=False):
-        media = project_path(root, take.media_path)
-        sidecar = project_path(root, take.sidecar_path)
-        thumb = project_path(root, take.thumbnail_path)
-        base = base_take_name(scene_number, shot.number, shot.description, take.take_number, db.scene_digits)
-
-        new_media = media_dir / f"{base}{media.suffix.lower()}" if media else None
-        new_sidecar = media_dir / f"{base}_workflow.png" if sidecar else None
-        new_thumb = thumbs_dir / f"{base}.jpg" if thumb else None
-
-        if media and media.exists() and new_media and media.resolve() != new_media.resolve():
-            new_media.parent.mkdir(parents=True, exist_ok=True)
-            media.rename(new_media)
-        if sidecar and sidecar.exists() and new_sidecar and sidecar.resolve() != new_sidecar.resolve():
-            new_sidecar.parent.mkdir(parents=True, exist_ok=True)
-            sidecar.rename(new_sidecar)
-        if thumb and thumb.exists() and new_thumb and thumb.resolve() != new_thumb.resolve():
-            new_thumb.parent.mkdir(parents=True, exist_ok=True)
-            thumb.rename(new_thumb)
-
-        db.update_take_paths(
-            take.id,
-            relative_to_project(root, new_media) or take.media_path,
-            relative_to_project(root, new_sidecar),
-            relative_to_project(root, new_thumb),
-        )
+    with file_change(db, root) as change:
+        _rebuild(db, root, shot, scene_number, change)
 
 
-def delete_take_files_and_record(db: Database, root: Path, take: Take) -> None:
-    delete_take_files(root, take)
-    db.delete_take(take.id)
+def rename_selection(db, root, scene, shot, number, description, shot_number, shot_description):
+    with file_change(db, root) as change:
+        if db.scene(scene.id) != scene or (shot and db.shot(shot.id) != shot):
+            raise ValueError("Selection changed externally. Reselect it and retry.")
+        db.update_scene_and_shot(scene.id, number, description, shot.id if shot else None,
+                                 shot_number, shot_description)
+        if scene.number != number:
+            for current in db.shots_for_scene(scene.id):
+                _rebuild(db, root, current, number, change)
+        elif shot and (shot.number, shot.description) != (shot_number, shot_description):
+            _rebuild(db, root, db.shot(shot.id), number, change)
 
 
-def delete_shot_files_and_record(db: Database, root: Path, shot: Shot, scene_number: int) -> None:
-    for take in db.takes_for_shot(shot.id, include_binned=True):
-        delete_take_files(root, take)
-    shutil.rmtree(shot_folder(root, scene_number, shot.number, db.scene_digits), ignore_errors=True)
-    shutil.rmtree(thumb_folder(root, scene_number, shot.number, db.scene_digits), ignore_errors=True)
-    db.delete_shot(shot.id)
+def _check_version(db, expected_version):
+    if expected_version is not None and db.data_version != expected_version:
+        raise ValueError("Project changed during confirmation. Review the current selection and retry.")
 
 
-def delete_scene_files_and_record(db: Database, root: Path, scene_id: int) -> None:
-    scene = db.scene(scene_id)
-    for take in db.takes_for_scene(scene_id, include_binned=True):
-        delete_take_files(root, take)
-    shutil.rmtree(root / "media" / scene_code(scene.number, db.scene_digits), ignore_errors=True)
-    shutil.rmtree(root / "thumbnails" / scene_code(scene.number, db.scene_digits), ignore_errors=True)
-    db.delete_scene(scene_id)
+def _discard(root, takes, change):
+    for take in takes:
+        for path in take_paths(root, take, required=False):
+            if path and path.exists():
+                change.discard(path)
 
 
-def delete_take_files(root: Path, take: Take) -> None:
-    for path in [
-        project_path(root, take.media_path),
-        project_path(root, take.sidecar_path),
-        project_path(root, take.thumbnail_path),
-    ]:
-        if path and path.exists() and path.is_file():
-            path.unlink()
+def delete_take_files_and_record(db: Database, root: Path, take: Take, *, expected_version=None) -> None:
+    with file_change(db, root) as change:
+        _check_version(db, expected_version)
+        if db.take(take.id) != take:
+            raise ValueError("Take changed externally")
+        _discard(root, [take], change)
+        db.delete_take(take.id)
+
+
+def delete_shot_files_and_record(db: Database, root: Path, shot: Shot, scene_number: int,
+                                 *, expected_version=None) -> None:
+    with file_change(db, root) as change:
+        _check_version(db, expected_version)
+        if db.shot(shot.id) != shot or db.scene(shot.scene_id).number != scene_number:
+            raise ValueError("Shot changed externally")
+        _discard(root, db.takes_for_shot(shot.id, include_binned=True), change)
+        db.delete_shot(shot.id)
+
+
+def delete_scene_files_and_record(db: Database, root: Path, scene_id: int, expected=None,
+                                  *, expected_version=None) -> None:
+    with file_change(db, root) as change:
+        _check_version(db, expected_version)
+        if expected and db.scene(scene_id) != expected:
+            raise ValueError("Scene changed externally")
+        _discard(root, db.takes_for_scene(scene_id, include_binned=True), change)
+        db.delete_scene(scene_id)
+
+
+def _bin(db, root, take, binned):
+    with file_change(db, root) as change:
+        if db.take(take.id) != take or bool(take.is_binned) == binned:
+            raise ValueError("Take changed externally")
+        paths = take_paths(root, take)
+        shot = db.shot(take.shot_id)
+        scene = db.scene(shot.scene_id)
+        if binned:
+            folder = root / "bin" / scene_code(scene.number, db.scene_digits) / shot_code(shot.number)
+            new = [folder / p.name if p else None for p in paths]
+        else:
+            new = _new_paths(root, db, take, shot, scene.number, paths)
+        # A JPEG original and its thumbnail may share a basename in the bin.
+        moved = []
+        for src, dst in zip(paths, new):
+            if src:
+                dst = ensure_unique_path(managed(root, dst))
+                change.move(src, dst)
+            moved.append(relative_to_project(root, dst))
+        db.update_take_paths(take.id, *moved)
+        db.set_binned(take.id, binned)
 
 
 def move_take_to_bin(db: Database, root: Path, take: Take) -> None:
-    move_take_between_roots(db, root, take, "bin")
-    db.set_binned(take.id, True)
+    _bin(db, root, take, True)
 
 
 def restore_take_from_bin(db: Database, root: Path, take: Take) -> None:
-    shot = db.shot(take.shot_id)
-    scene = db.scene(shot.scene_id)
-    base = base_take_name(scene.number, shot.number, shot.description, take.take_number, db.scene_digits)
-    media = project_path(root, take.media_path)
-    sidecar = project_path(root, take.sidecar_path)
-    thumb = project_path(root, take.thumbnail_path)
-    media_dir = shot_folder(root, scene.number, shot.number, db.scene_digits)
-    thumb_dir = thumb_folder(root, scene.number, shot.number, db.scene_digits)
-    media_dir.mkdir(parents=True, exist_ok=True)
-    thumb_dir.mkdir(parents=True, exist_ok=True)
-
-    new_media = media_dir / f"{base}{media.suffix.lower()}" if media else None
-    new_sidecar = media_dir / f"{base}_workflow.png" if sidecar else None
-    new_thumb = thumb_dir / f"{base}.jpg" if thumb else None
-
-    if media and media.exists() and new_media:
-        new_media = ensure_unique_path(new_media)
-        media.rename(new_media)
-    if sidecar and sidecar.exists() and new_sidecar:
-        new_sidecar = ensure_unique_path(new_sidecar)
-        sidecar.rename(new_sidecar)
-    if thumb and thumb.exists() and new_thumb:
-        new_thumb = ensure_unique_path(new_thumb)
-        thumb.rename(new_thumb)
-
-    db.update_take_paths(
-        take.id,
-        relative_to_project(root, new_media) or take.media_path,
-        relative_to_project(root, new_sidecar),
-        relative_to_project(root, new_thumb),
-    )
-    db.set_binned(take.id, False)
+    _bin(db, root, take, False)
 
 
-def move_take_between_roots(db: Database, root: Path, take: Take, target_root_name: str) -> None:
-    media = project_path(root, take.media_path)
-    sidecar = project_path(root, take.sidecar_path)
-    thumb = project_path(root, take.thumbnail_path)
-    shot = db.shot(take.shot_id)
-    scene = db.scene(shot.scene_id)
-    target_dir = root / target_root_name / scene_code(scene.number, db.scene_digits) / shot_code(shot.number)
-    target_dir.mkdir(parents=True, exist_ok=True)
+@dataclass
+class ExportReport:
+    exported: list[int] = field(default_factory=list)
+    skipped: list[int] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
 
-    def move_one(path: Path | None) -> Path | None:
-        if path is None or not path.exists():
-            return None
-        target = ensure_unique_path(target_dir / path.name)
-        path.rename(target)
-        return target
 
-    new_media = move_one(media)
-    new_sidecar = move_one(sidecar)
-    new_thumb = move_one(thumb)
-    db.update_take_paths(
-        take.id,
-        relative_to_project(root, new_media) or take.media_path,
-        relative_to_project(root, new_sidecar),
-        relative_to_project(root, new_thumb),
-    )
+def export_report(db, root, conflict_mode="rename"):
+    if conflict_mode not in {"skip", "overwrite", "rename"}:
+        raise ValueError("Invalid export mode")
+    report = ExportReport()
+    with file_change(db, root) as change:
+        folder = managed(root, root / "exports" / "approved")
+        for take in db.approved_takes():
+            media, sidecar, _ = take_paths(root, take, required=False)
+            sources = [media, sidecar] if sidecar else [media]
+            missing = [relative_to_project(root, p) for p in sources if not p.is_file()]
+            if missing:
+                report.missing.extend(missing)
+                continue
+            counter = 1
+            while True:
+                suffix = "" if counter == 1 else f"_{counter}"
+                targets = [folder / f"{media.stem}_Approved{suffix}{media.suffix.lower()}"]
+                if sidecar:
+                    targets.append(folder / f"{sidecar.stem}{suffix}{sidecar.suffix}")
+                collision = any(managed(root, p).exists() for p in targets)
+                if not collision or conflict_mode != "rename":
+                    break
+                counter += 1
+            if collision and conflict_mode == "skip":
+                report.skipped.append(take.id)
+                continue
+            for src, dst in zip(sources, targets):
+                change.copy(src, dst, overwrite=conflict_mode == "overwrite")
+            report.exported.append(take.id)
+        db.set_exported(report.exported)
+    return report
 
 
 def export_approved(db: Database, root: Path, conflict_mode: str) -> int:
-    export_dir = root / "exports" / "approved"
-    export_dir.mkdir(parents=True, exist_ok=True)
-    exported: list[int] = []
-    for take in db.approved_takes():
-        media = project_path(root, take.media_path)
-        if not media or not media.exists():
-            continue
-        destination = export_dir / f"{media.stem}_Approved{media.suffix.lower()}"
-        final_destination = resolve_export_conflict(destination, conflict_mode)
-        if final_destination is not None:
-            shutil.copy2(media, final_destination)
-            exported.append(take.id)
-        if take.sidecar_path:
-            sidecar = project_path(root, take.sidecar_path)
-            if sidecar and sidecar.exists():
-                sidecar_destination = export_dir / sidecar.name
-                final_sidecar = resolve_export_conflict(sidecar_destination, conflict_mode)
-                if final_sidecar is not None:
-                    shutil.copy2(sidecar, final_sidecar)
-    db.set_exported(exported)
-    return len(exported)
-
-
-def resolve_export_conflict(destination: Path, conflict_mode: str) -> Path | None:
-    if not destination.exists():
-        return destination
-    if conflict_mode == "overwrite":
-        return destination
-    if conflict_mode == "skip":
-        return None
-    if conflict_mode == "rename":
-        return ensure_unique_path(destination)
-    raise ValueError("Export canceled due to file conflict.")
+    return len(export_report(db, root, conflict_mode).exported)

@@ -6,3 +6,11 @@ __pycache__/
 build/
 dist/
 *.spec
+.local/
+*.key
+*.pem
+*.pfx
+.env
+*.db
+*.db-*
+*.pur

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QMimeData, QThread, QTimer, QUrl, Qt, QSize, Signal, Slot
-from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtCore import QMimeData, QThread, QTimer, QUrl, Qt, QSize, Slot
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QKeySequence, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -47,13 +48,15 @@ from .media import (
     delete_shot_files_and_record,
     delete_take_files_and_record,
     ensure_project_dirs,
-    export_approved,
-    import_take,
+    export_report,
+    import_batch,
     move_take_to_bin,
-    rebuild_take_paths,
+    rename_selection,
     restore_take_from_bin,
 )
 from . import __version__
+from .workers import MediaWorker
+from .thumbnails import THUMB, ThumbnailDelegate
 from .settings import load_last_project, save_last_project
 from .utils import project_path, quoted_path, scene_code, shot_code, snake_case
 
@@ -74,6 +77,7 @@ class TakeList(QListWidget):
         self.setResizeMode(QListWidget.Adjust)
         self.setMovement(QListWidget.Static)
         self.setSpacing(10)
+        self.setItemDelegate(ThumbnailDelegate(self, window, (196, 198)))
 
     def dragEnterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if event.mimeData().hasUrls():
@@ -101,7 +105,7 @@ class TakeList(QListWidget):
             take_id = item.data(Qt.UserRole)
             take = self.window.db.take(take_id) if self.window.db else None
             if take:
-                media = project_path(self.window.project_root_path(), take.media_path)
+                media = self.window.display_path(take.media_path)
                 if media and media.exists():
                     urls.append(QUrl.fromLocalFile(str(media)))
         if not urls:
@@ -123,6 +127,7 @@ class PureRefAssetList(QListWidget):
         self.setResizeMode(QListWidget.Adjust)
         self.setMovement(QListWidget.Static)
         self.setSpacing(6)
+        self.setItemDelegate(ThumbnailDelegate(self, window, (148, 122)))
 
 class ImportMetadataDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -172,52 +177,6 @@ class PromptDialog(QDialog):
         return self.prompt.toPlainText().strip()
 
 
-class ImportWorker(QObject):
-    finished = Signal(int)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        db_path: Path,
-        root: Path,
-        shot_id: int,
-        scene_number: int,
-        paths: list[Path],
-        model: str,
-        prompt: str,
-    ) -> None:
-        super().__init__()
-        self.db_path = db_path
-        self.root = root
-        self.shot_id = shot_id
-        self.scene_number = scene_number
-        self.paths = paths
-        self.model = model
-        self.prompt = prompt
-
-    @Slot()
-    def run(self) -> None:
-        db: Database | None = None
-        try:
-            db = Database(self.db_path)
-            shot = db.shot(self.shot_id)
-            take = import_take(
-                db,
-                self.root,
-                shot,
-                self.scene_number,
-                self.paths,
-                self.model,
-                self.prompt,
-            )
-            self.finished.emit(take.id)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        finally:
-            if db is not None:
-                db.close()
-
-
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -231,8 +190,15 @@ class MainWindow(QMainWindow):
         self.current_take_id: int | None = None
         self._building_ui = False
         self._import_thread: QThread | None = None
-        self._import_worker: ImportWorker | None = None
+        self._import_worker: MediaWorker | None = None
         self._import_progress: QProgressDialog | None = None
+
+        self._version = None
+        self._edit_scene = self._edit_shot = self._shown_take = None
+        self._drafts = {}
+        self._watch = QTimer(self)
+        self._watch.timeout.connect(self.check_project_changes)
+        self._watch.start(1500)
 
         self.tree = QTreeWidget()
         self.tree.setObjectName("sceneTree")
@@ -287,11 +253,11 @@ class MainWindow(QMainWindow):
 
         self.stars = QSpinBox()
         self.stars.setRange(0, 5)
-        self.stars.valueChanged.connect(self.save_review)
+        self.stars.valueChanged.connect(lambda _: self.save_review("stars"))
 
         self.status = QComboBox()
         self.status.addItems(STATUSES)
-        self.status.currentTextChanged.connect(self.save_review)
+        self.status.currentTextChanged.connect(lambda _: self.save_review("status"))
 
         self.model = QLineEdit()
         self.model.setPlaceholderText("Model used")
@@ -894,6 +860,9 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         root = Path(folder)
+        if (root / "project.db").exists():
+            QMessageBox.warning(self, "Existing project", "Select Open Project for this folder.")
+            return
         if any(root.iterdir()):
             reply = QMessageBox.question(
                 self,
@@ -907,19 +876,43 @@ class MainWindow(QMainWindow):
     def open_project(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open ShotRack Project Folder")
         if folder:
-            self.load_project(Path(folder))
+            self.load_project(Path(folder), existing=True)
 
-    def load_project(self, root: Path) -> None:
+    def load_project(self, root: Path, *, existing: bool = False) -> None:
         if self._import_thread is not None:
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             return
-        ensure_project_dirs(root)
-        new_db = Database(root / "project.db")
+        root = root.resolve()
+        try:
+            path = project_path(root, "project.db")
+            new_db = Database(path, existing=existing)
+            try:
+                ensure_project_dirs(root)
+                work = project_path(root, ".shotrack-work")
+                pending = work.is_dir() and any(work.iterdir())
+            except Exception:
+                new_db.close()
+                raise
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Open Project Failed", str(exc))
+            return
         self.stop_playback()
         if self.db:
             self.db.close()
+        self._drafts.clear()
+        self._shown_take = self._edit_scene = self._edit_shot = None
+        self.comment_edit.clear()
+        self.scene_description.clear()
+        self.shot_description.clear()
+        self.scene_number.setValue(1)
+        self.shot_number.setValue(10)
+        self.pureref_asset_list.clearSelection()
+        self.pureref_asset_list.setCurrentRow(-1)
         self.project_root = root
         self.db = new_db
+        self._version = new_db.data_version
+        if pending:
+            self.statusBar().showMessage("Media work in progress or interrupted. Check diagnose before editing.")
         try:
             save_last_project(root)
         except OSError as exc:
@@ -929,6 +922,41 @@ class MainWindow(QMainWindow):
         self.current_take_id = None
         self.setWindowTitle(f"ShotRack {__version__} - {root.name}")
         self.refresh_all()
+
+    def check_project_changes(self):
+        if not self.db or self._import_thread or QApplication.activeModalWidget():
+            return
+        try:
+            version = self.db.data_version
+            if version == self._version:
+                return
+            self._version = version
+            scene = self._edit_scene
+            shot = self._edit_shot
+            dirty = (scene and (self.scene_number.value(), self.scene_description.text()) !=
+                     (scene.number, scene.description)) or (
+                shot and (self.shot_number.value(), self.shot_description.text()) !=
+                (shot.number, shot.description))
+            if self.current_shot_id and not self.db.conn.execute(
+                "SELECT 1 FROM shots WHERE id=?", (self.current_shot_id,)
+            ).fetchone():
+                self.current_shot_id = self.current_take_id = None
+                dirty = False
+            if self.current_scene_id and not self.db.conn.execute(
+                "SELECT 1 FROM scenes WHERE id=?", (self.current_scene_id,)
+            ).fetchone():
+                self.current_scene_id = self.current_shot_id = self.current_take_id = None
+                dirty = False
+            if not dirty:
+                if self.current_shot_id:
+                    self.populate_shot_editor()
+                elif self.current_scene_id:
+                    self.populate_scene_editor()
+            self.refresh_all()
+            self.statusBar().showMessage("Project updated externally", 4000)
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            self._version = None
+            self.statusBar().showMessage(str(exc), 4000)
 
     def refresh_all(self) -> None:
         self.refresh_tree()
@@ -944,14 +972,14 @@ class MainWindow(QMainWindow):
             self.tree.clear()
             if not self.db:
                 return
-            for scene in self.db.scenes():
+            for scene, shots in self.db.scene_tree():
                 scene_label = scene_code(scene.number, self.db.scene_digits)
                 if scene.description:
                     scene_label = f"{scene_label}  {scene.description}"
                 scene_item = QTreeWidgetItem([scene_label])
                 scene_item.setData(0, Qt.UserRole, ("scene", scene.id))
                 self.tree.addTopLevelItem(scene_item)
-                for shot in self.db.shots_for_scene(scene.id):
+                for shot in shots:
                     label = f"{shot_code(shot.number)}  {shot.description}"
                     shot_item = QTreeWidgetItem([label])
                     shot_item.setData(0, Qt.UserRole, ("shot", shot.id))
@@ -964,49 +992,36 @@ class MainWindow(QMainWindow):
         finally:
             self.tree.blockSignals(blocked)
 
+    def update_item(self, item, take, count):
+        marker = f"\nComments: {count}" if count else ""
+        item.setText(f"TK_{take.take_number:03d}  {asset_type_label(take)}\n"
+                     f"{take.status}\n{'*' * take.stars}{marker}")
+        item.setData(Qt.UserRole, take.id)
+        approved = take.status == "Approved"
+        item.setBackground(QBrush(QColor("#1f7a3a" if approved else "#3a4658"))
+                           if approved or count else QBrush())
+        item.setForeground(QBrush(QColor("#ffffff")) if approved else QBrush())
+        item.setData(THUMB, (take.thumbnail_path, approved, bool(count), take.media_type))
+
     def refresh_takes(self) -> None:
-        selected_take_id = self.current_take_id
+        selected = self.current_take_id
+        self.current_take_id = None
         self.take_list.blockSignals(True)
-        self.take_list.clear()
-        if not self.db or not self.current_shot_id:
+        try:
+            self.take_list.clear()
+            if self.db and self.current_shot_id:
+                counts = self.db.shot_counts(self.current_shot_id)
+                for take in self.db.takes_for_shot(self.current_shot_id):
+                    item = QListWidgetItem()
+                    self.update_item(item, take, counts.get(take.id, 0))
+                    self.take_list.addItem(item)
+                    if take.id == selected:
+                        self.take_list.setCurrentItem(item)
+                        self.current_take_id = selected
+        finally:
             self.take_list.blockSignals(False)
-            return
-        selected_item = None
-        for take in self.db.takes_for_shot(self.current_shot_id):
-            comment_count = self.db.comment_count(take.id)
-            comment_marker = f"\nComments: {comment_count}" if comment_count else ""
-            label = (
-                f"TK_{take.take_number:03d}  {asset_type_label(take)}\n"
-                f"{take.status}\n"
-                f"{'*' * take.stars}{comment_marker}"
-            )
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, take.id)
-            if take.status == "Approved":
-                item.setBackground(QBrush(QColor("#1f7a3a")))
-                item.setForeground(QBrush(QColor("#ffffff")))
-            elif comment_count:
-                item.setBackground(QBrush(QColor("#3a4658")))
-            thumb = project_path(self.project_root_path(), take.thumbnail_path)
-            if thumb and thumb.exists():
-                item.setIcon(
-                    make_take_icon(
-                        thumb,
-                        take.status == "Approved",
-                        comment_count > 0,
-                        take.media_type,
-                    )
-                )
-            self.take_list.addItem(item)
-            if take.id == selected_take_id:
-                selected_item = item
-        if selected_item is not None:
-            self.take_list.setCurrentItem(selected_item)
-            self.current_take_id = selected_take_id
-        else:
-            self.current_take_id = None
-        self.take_list.blockSignals(False)
         self.refresh_take_detail()
+        self.update_enabled_state()
 
     def refresh_bin(self) -> None:
         self.bin_list.clear()
@@ -1025,19 +1040,15 @@ class MainWindow(QMainWindow):
         self.pureref_asset_list.clear()
         if not self.db:
             return
-        for take in self.db.project_takes():
-            shot = self.db.shot(take.shot_id)
-            scene = self.db.scene(shot.scene_id)
+        for row in self.db.assets():
             item = QListWidgetItem(
-                f"{scene_code(scene.number, self.db.scene_digits)} / {shot_code(shot.number)}\n"
-                f"TK_{take.take_number:03d}  {asset_type_label(take)}"
+                f"{scene_code(row['scene'], self.db.scene_digits)} / {shot_code(row['shot'])}\n"
+                f"TK_{row['take_number']:03d}  {row['media_type'].upper()}"
             )
-            item.setData(Qt.UserRole, take.id)
-            thumb = project_path(self.project_root_path(), take.thumbnail_path)
-            if thumb and thumb.exists():
-                item.setIcon(make_take_icon(thumb, False, False, take.media_type))
+            item.setData(Qt.UserRole, row["id"])
+            item.setData(THUMB, (row["thumbnail_path"], False, False, row["media_type"]))
             self.pureref_asset_list.addItem(item)
-            if take.id == selected_id:
+            if row["id"] == selected_id:
                 self.pureref_asset_list.setCurrentItem(item)
         self.pureref_add_button.setEnabled(self.pureref_asset_list.currentItem() is not None)
 
@@ -1120,6 +1131,7 @@ class MainWindow(QMainWindow):
             return
         shot = self.db.shot(self.current_shot_id)
         scene = self.db.scene(shot.scene_id)
+        self._edit_scene, self._edit_shot = scene, shot
         self._building_ui = True
         self.scene_number.setValue(scene.number)
         self.scene_description.setText(scene.description)
@@ -1131,6 +1143,7 @@ class MainWindow(QMainWindow):
         if not self.db or not self.current_scene_id:
             return
         scene = self.db.scene(self.current_scene_id)
+        self._edit_scene, self._edit_shot = scene, None
         self._building_ui = True
         self.scene_number.setValue(scene.number)
         self.scene_description.setText(scene.description)
@@ -1139,7 +1152,14 @@ class MainWindow(QMainWindow):
         self._building_ui = False
 
     def refresh_take_detail(self) -> None:
+        previous = self._shown_take
+        if previous:
+            draft = self.model.text() if self.model.text() != previous.model else None
+            self._drafts[previous.id] = (self.comment_edit.toPlainText(), draft)
         take = self.current_take()
+        self._shown_take = take
+        comment, draft = self._drafts.get(take.id, ("", None)) if take else ("", None)
+        self.comment_edit.setPlainText(comment)
         self._building_ui = True
         self.comments.clear()
         self.stop_playback(reset_source=False)
@@ -1157,8 +1177,8 @@ class MainWindow(QMainWindow):
         self.title_label.setText(Path(take.media_path).name)
         self.stars.setValue(take.stars)
         self.status.setCurrentText(take.status)
-        self.model.setText(take.model)
-        media = project_path(self.project_root_path(), take.media_path)
+        self.model.setText(take.model if draft is None else draft)
+        media = self.display_path(take.media_path)
         if take.media_type in {"video", "audio"} and media and media.exists():
             self.preview_stack.setCurrentWidget(self.video_widget)
             self.player.setSource(QUrl.fromLocalFile(str(media)))
@@ -1172,7 +1192,7 @@ class MainWindow(QMainWindow):
         else:
             self.player.setSource(QUrl())
             self.preview_stack.setCurrentWidget(self.preview_label)
-            thumb = project_path(self.project_root_path(), take.thumbnail_path)
+            thumb = self.display_path(take.thumbnail_path)
             if thumb and thumb.exists():
                 pixmap = QPixmap(str(thumb)).scaled(
                     self.preview_label.width(),
@@ -1220,28 +1240,32 @@ class MainWindow(QMainWindow):
         if not self.db:
             QMessageBox.information(self, "No Project", "Create or open a project first.")
             return
-        scene = self.db.create_scene()
+        try:
+            scene = self.db.create_scene()
+        except (ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Add Scene Failed", str(exc))
+            return
         self.current_scene_id = scene.id
         self.current_shot_id = None
         self.current_take_id = None
         self.refresh_tree()
         self.populate_scene_editor()
-        self.update_enabled_state()
+        self.refresh_takes()
 
     def add_shot(self) -> None:
         if not self.db:
             QMessageBox.information(self, "No Project", "Create or open a project first.")
             return
         scene_id = self.current_scene_id
-        if scene_id is None:
-            scene = self.db.create_scene()
-            scene_id = scene.id
-            self.current_scene_id = scene_id
         try:
-            shot = self.db.create_shot(scene_id)
-        except ValueError as exc:
+            with self.db.atomic():
+                if scene_id is None:
+                    scene_id = self.db.create_scene().id
+                shot = self.db.create_shot(scene_id)
+        except (ValueError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "Add Shot Failed", str(exc))
             return
+        self.current_scene_id = scene_id
         self.current_shot_id = shot.id
         self.current_take_id = None
         self.refresh_tree()
@@ -1254,13 +1278,14 @@ class MainWindow(QMainWindow):
         new_scene_number = self.scene_number.value()
         scene_description = self.scene_description.text().strip()
         try:
-            self.db.update_scene_and_shot(
-                self.current_scene_id, new_scene_number, scene_description,
-                self.current_shot_id, self.shot_number.value(),
-                snake_case(self.shot_description.text()),
-            )
-            for shot in self.db.shots_for_scene(self.current_scene_id):
-                rebuild_take_paths(self.db, self.project_root_path(), shot, new_scene_number)
+            self.stop_playback()
+            rename_selection(self.db, self.project_root_path(), self._edit_scene, self._edit_shot,
+                             new_scene_number, scene_description, self.shot_number.value(),
+                             snake_case(self.shot_description.text()))
+            if self.current_shot_id:
+                self.populate_shot_editor()
+            else:
+                self.populate_scene_editor()
         except Exception as exc:
             QMessageBox.critical(self, "Rename Failed", str(exc))
         self.refresh_all()
@@ -1270,7 +1295,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Shot Selected", "Select a shot before importing.")
             return
         if self._import_thread is not None:
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             return
         missing = [str(path) for path in paths if not path.exists()]
         if missing:
@@ -1283,8 +1308,17 @@ class MainWindow(QMainWindow):
         shot = self.db.shot(self.current_shot_id)
         scene = self.db.scene(shot.scene_id)
 
-        progress = QProgressDialog("Copying media and creating thumbnail...", "", 0, 0, self)
-        progress.setWindowTitle("Importing Media")
+        groups = [paths] if (len(paths) == 2 and
+            {p.suffix.lower() for p in paths} in ({".mp4", ".png"}, {".mov", ".png"})) else [[p] for p in paths]
+        root = self.project_root_path()
+        self.start_operation("Importing media", lambda db: import_batch(
+            db, root, shot, scene.number, groups, model, prompt)[-1].id, self.on_import_finished)
+
+    def start_operation(self, title, operation, finished):
+        if self._import_thread is not None:
+            return
+        progress = QProgressDialog(title + "...", "", 0, 0, self)
+        progress.setWindowTitle(title)
         progress.setCancelButton(None)
         progress.setWindowFlag(Qt.WindowCloseButtonHint, False)
         progress.setWindowModality(Qt.WindowModal)
@@ -1293,18 +1327,10 @@ class MainWindow(QMainWindow):
         progress.show()
 
         thread = QThread(self)
-        worker = ImportWorker(
-            self.db.db_path,
-            self.project_root_path(),
-            shot.id,
-            scene.number,
-            list(paths),
-            model,
-            prompt,
-        )
+        worker = MediaWorker(self.db.db_path, operation)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.finished.connect(self.on_import_finished)
+        worker.finished.connect(finished)
         worker.failed.connect(self.on_import_failed)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
@@ -1315,7 +1341,7 @@ class MainWindow(QMainWindow):
         self._import_progress = progress
         thread.start()
 
-    @Slot(int)
+    @Slot(object)
     def on_import_finished(self, take_id: int) -> None:
         self.current_take_id = take_id
         self.refresh_takes()
@@ -1328,7 +1354,7 @@ class MainWindow(QMainWindow):
     def on_import_failed(self, message: str) -> None:
         if self._import_progress is not None:
             self._import_progress.close()
-        QMessageBox.critical(self, "Import Failed", message)
+        QMessageBox.critical(self, "Media operation failed", message)
 
     @Slot()
     def on_import_thread_finished(self) -> None:
@@ -1336,6 +1362,8 @@ class MainWindow(QMainWindow):
             self._import_thread.deleteLater()
         self._import_thread = None
         self._import_worker = None
+        if self._import_progress:
+            self._import_progress.deleteLater()
         self._import_progress = None
 
     def choose_import_files(self) -> None:
@@ -1371,25 +1399,34 @@ class MainWindow(QMainWindow):
         else:
             super().dropEvent(event)
 
-    def save_review(self) -> None:
-        if self._building_ui or not self.db or not self.current_take_id:
+    def save_review(self, field: str) -> None:
+        if self._building_ui or not self.db or not self.current_take_id or not self._shown_take:
             return
-        self.db.update_take_review(
-            self.current_take_id,
-            self.stars.value(),
-            self.status.currentText(),
-        )
-        self.refresh_takes()
+        value = self.stars.value() if field == "stars" else self.status.currentText()
+        try:
+            self.db.change_review(self.current_take_id, field, value, getattr(self._shown_take, field))
+            current = self.current_take()
+            self._shown_take = current
+            self._building_ui = True
+            self.stars.setValue(current.stars)
+            self.status.setCurrentText(current.status)
+            self._building_ui = False
+            item = self.take_list.currentItem()
+            if item:
+                self.update_item(item, current, self.db.comment_count(current.id))
+        except (ValueError, sqlite3.Error) as exc:
+            self.refresh_takes()
+            QMessageBox.warning(self, "Review changed", str(exc))
 
     def save_generation_info(self) -> None:
         if self._building_ui or not self.db or not self.current_take_id:
             return
-        self.db.update_take_generation(
-            self.current_take_id,
-            self.model.text().strip(),
-            self.db.take(self.current_take_id).prompt,
-        )
-        self.refresh_takes()
+        try:
+            self.db.change_generation(self._shown_take, self.model.text().strip())
+            self._shown_take = self.current_take()
+            self.model.setText(self._shown_take.model)
+        except (ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Model changed", str(exc))
 
     def edit_current_prompt(self) -> None:
         take = self.current_take()
@@ -1398,21 +1435,27 @@ class MainWindow(QMainWindow):
         dialog = PromptDialog(take.prompt, self)
         if dialog.exec() != QDialog.Accepted:
             return
-        self.db.update_take_generation(
-            take.id,
-            self.model.text().strip(),
-            dialog.value(),
-        )
-        self.refresh_take_detail()
+        try:
+            self.db.change_generation(take, self.model.text().strip(), dialog.value())
+            self._shown_take = self.current_take()
+            self.model.setText(self._shown_take.model)
+        except (ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Prompt changed", str(exc))
 
     def add_comment(self) -> None:
         body = self.comment_edit.toPlainText().strip()
         if not body or not self.db or not self.current_take_id:
             return
-        self.db.add_comment(self.current_take_id, body)
+        try:
+            self.db.add_comment(self.current_take_id, body)
+        except sqlite3.Error as exc:
+            QMessageBox.warning(self, "Comment not saved", str(exc))
+            return
         self.comment_edit.clear()
-        self.refresh_takes()
         self.refresh_take_detail()
+        item = self.take_list.currentItem()
+        if item:
+            self.update_item(item, self.current_take(), self.comments.count())
 
     def open_media(self) -> None:
         take = self.current_take()
@@ -1424,23 +1467,25 @@ class MainWindow(QMainWindow):
         if not self.db:
             return
         take = self.db.take(take_id)
-        self.open_path(project_path(self.project_root_path(), take.media_path))
+        self.open_path(self.display_path(take.media_path))
 
     def open_sidecar(self) -> None:
         take = self.current_take()
         if not take:
             return
         if take.sidecar_path:
-            self.open_folder_selecting(project_path(self.project_root_path(), take.sidecar_path))
+            self.open_folder_selecting(self.display_path(take.sidecar_path))
             return
         if take.media_type == "image":
-            self.open_folder_selecting(project_path(self.project_root_path(), take.media_path))
+            self.open_folder_selecting(self.display_path(take.media_path))
 
     def open_scene_folder(self) -> None:
         if not self.db or not self.current_scene_id:
             return
         scene = self.db.scene(self.current_scene_id)
-        folder = self.project_root_path() / "media" / scene_code(scene.number, self.db.scene_digits)
+        folder = self.display_path("media/" + scene_code(scene.number, self.db.scene_digits))
+        if not folder:
+            return
         folder.mkdir(parents=True, exist_ok=True)
         self.open_folder(folder)
 
@@ -1470,6 +1515,7 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         try:
+            self.stop_playback()
             move_take_to_bin(self.db, self.project_root_path(), take)
             self.current_take_id = None
             self.refresh_all()
@@ -1480,6 +1526,7 @@ class MainWindow(QMainWindow):
         take = self.current_take()
         if not self.db or not take:
             return
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Asset",
@@ -1488,7 +1535,10 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         try:
-            delete_take_files_and_record(self.db, self.project_root_path(), take)
+            self.stop_playback()
+            delete_take_files_and_record(self.db, self.project_root_path(), take, expected_version=version)
+            self._shown_take = None
+            self._drafts.pop(take.id, None)
             self.current_take_id = None
             self.refresh_all()
         except Exception as exc:
@@ -1499,6 +1549,7 @@ class MainWindow(QMainWindow):
             return
         shot = self.db.shot(self.current_shot_id)
         scene = self.db.scene(shot.scene_id)
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Shot",
@@ -1507,9 +1558,21 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         try:
-            delete_shot_files_and_record(self.db, self.project_root_path(), shot, scene.number)
+            self.stop_playback()
+            removed = self.db.takes_for_shot(shot.id, include_binned=True)
+            delete_shot_files_and_record(self.db, self.project_root_path(), shot, scene.number,
+                                         expected_version=version)
+            self._shown_take = None
+            for take in removed:
+                self._drafts.pop(take.id, None)
             self.current_shot_id = None
             self.current_take_id = None
+            if self.current_scene_id:
+                self.populate_scene_editor()
+            else:
+                self._edit_scene = self._edit_shot = None
+                self.scene_description.clear()
+                self.shot_description.clear()
             self.refresh_all()
         except Exception as exc:
             QMessageBox.critical(self, "Delete Failed", str(exc))
@@ -1518,6 +1581,7 @@ class MainWindow(QMainWindow):
         if not self.db or not self.current_scene_id:
             return
         scene = self.db.scene(self.current_scene_id)
+        version = self.db.data_version
         reply = QMessageBox.question(
             self,
             "Delete Scene",
@@ -1526,10 +1590,17 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         try:
-            delete_scene_files_and_record(self.db, self.project_root_path(), scene.id)
-            self.current_scene_id = None
-            self.current_shot_id = None
-            self.current_take_id = None
+            self.stop_playback()
+            removed = self.db.takes_for_scene(scene.id, include_binned=True)
+            delete_scene_files_and_record(self.db, self.project_root_path(), scene.id, scene,
+                                          expected_version=version)
+            self._shown_take = None
+            for take in removed:
+                self._drafts.pop(take.id, None)
+            self.current_scene_id = self.current_shot_id = self.current_take_id = None
+            self._edit_scene = self._edit_shot = None
+            self.scene_description.clear()
+            self.shot_description.clear()
             self.refresh_all()
         except Exception as exc:
             QMessageBox.critical(self, "Delete Failed", str(exc))
@@ -1558,12 +1629,21 @@ class MainWindow(QMainWindow):
         conflict_mode = self.choose_export_conflict_mode()
         if not conflict_mode:
             return
-        try:
-            count = export_approved(self.db, self.project_root_path(), conflict_mode)
-            QMessageBox.information(self, "Export Complete", f"Exported {count} approved take(s).")
-            self.refresh_all()
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", str(exc))
+        root = self.project_root_path()
+        self.start_operation("Exporting approved takes",
+                             lambda db: export_report(db, root, conflict_mode), self.on_export_finished)
+
+    @Slot(object)
+    def on_export_finished(self, report):
+        if self._import_progress:
+            self._import_progress.close()
+        text = f"Exported: {len(report.exported)}. Skipped: {len(report.skipped)}."
+        if report.skipped:
+            text += "\nSkipped take IDs: " + ", ".join(map(str, report.skipped))
+        if report.missing:
+            QMessageBox.warning(self, "Export incomplete", text + "\nMissing:\n" + "\n".join(report.missing))
+        else:
+            QMessageBox.information(self, "Export complete", text)
 
     def choose_export_conflict_mode(self) -> str | None:
         modes = ["rename", "overwrite", "skip", "cancel"]
@@ -1589,7 +1669,7 @@ class MainWindow(QMainWindow):
         else:
             candidates.extend([take.sidecar_path, take.thumbnail_path])
         for relative_path in candidates:
-            path = project_path(self.project_root_path(), relative_path)
+            path = self.display_path(relative_path)
             if path and path.exists():
                 return path.resolve()
         return None
@@ -1694,6 +1774,13 @@ class MainWindow(QMainWindow):
             return None
         return self.db.take(self.current_take_id)
 
+    def display_path(self, name):
+        try:
+            return project_path(self.project_root_path(), name)
+        except (ValueError, OSError):
+            self.statusBar().showMessage("Invalid media path. Run diagnose.", 5000)
+            return None
+
     def project_root_path(self) -> Path:
         if not self.project_root:
             raise RuntimeError("No project is open.")
@@ -1701,7 +1788,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if self._import_thread is not None and self._import_thread.isRunning():
-            QMessageBox.information(self, "Import in Progress", "Wait for the current import to finish.")
+            QMessageBox.information(self, "Media operation in progress", "Wait for the current operation to finish.")
             event.ignore()
             return
         self.stop_playback()
@@ -1722,7 +1809,7 @@ class MainWindow(QMainWindow):
         take = self.current_take()
         if not take:
             return None
-        media = project_path(self.project_root_path(), take.media_path)
+        media = self.display_path(take.media_path)
         if media and media.exists() and media.is_file():
             return media.resolve()
         return None
@@ -1809,77 +1896,20 @@ def asset_type_label(take: Take) -> str:
     return labels.get(take.media_type, take.media_type.upper() or "FILE")
 
 
-def make_take_icon(thumb: Path, approved: bool, has_comment: bool, media_type: str) -> QIcon:
-    pixmap = QPixmap(str(thumb)).scaled(180, 104, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    canvas = QPixmap(180, 104)
-    canvas.fill(QColor("#20242b"))
-
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing)
-    x = (canvas.width() - pixmap.width()) // 2
-    y = (canvas.height() - pixmap.height()) // 2
-    painter.drawPixmap(x, y, pixmap)
-    badge_text, badge_color = asset_badge(media_type)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QBrush(QColor(badge_color)))
-    painter.drawRoundedRect(8, 8, 54, 20, 5, 5)
-    painter.setPen(QColor("#ffffff"))
-    font = painter.font()
-    font.setBold(True)
-    font.setPointSize(8)
-    painter.setFont(font)
-    painter.drawText(8, 8, 54, 20, Qt.AlignCenter, badge_text)
-    if approved:
-        pen = QPen(QColor("#27ae60"))
-        pen.setWidth(5)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRect(2, 2, canvas.width() - 5, canvas.height() - 5)
-    if has_comment:
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#ffd166")))
-        painter.drawEllipse(canvas.width() - 28, 8, 18, 18)
-        painter.setPen(QColor("#111418"))
-        painter.drawText(canvas.width() - 28, 8, 18, 18, Qt.AlignCenter, "C")
-    painter.end()
-    return QIcon(canvas)
-
-
-def placeholder_pixmap(media_type: str) -> QPixmap:
-    canvas = QPixmap(240, 135)
-    canvas.fill(QColor("#2b3038"))
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(QPen(QColor("#5b6472")))
-    painter.drawRect(0, 0, canvas.width() - 1, canvas.height() - 1)
-    painter.setPen(QColor("#f1f3f5"))
-    font = painter.font()
-    font.setBold(True)
-    font.setPointSize(18)
-    painter.setFont(font)
-    painter.drawText(canvas.rect(), Qt.AlignCenter, asset_badge(media_type)[0])
-    painter.end()
-    return canvas
-
-
-def asset_badge(media_type: str) -> tuple[str, str]:
-    badges = {
-        "audio": ("AUD", "#7864d8"),
-        "video": ("VID", "#2d80b3"),
-        "image": ("IMG", "#c46a27"),
-    }
-    return badges.get(media_type, ("FILE", "#69707a"))
-
-
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("ShotRack")
     app.setApplicationVersion(__version__)
     window = MainWindow()
+    if "--self-test" in sys.argv:
+        window.show()
+        app.processEvents()
+        window.close()
+        return 0
     last_project = load_last_project()
     if last_project:
         try:
-            window.load_project(last_project)
+            window.load_project(last_project, existing=True)
         except Exception as exc:
             QMessageBox.warning(window, "Open Last Project Failed", str(exc))
     window.show()

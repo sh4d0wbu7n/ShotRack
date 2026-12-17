@@ -6,5 +6,8 @@ if (-not (Test-Path ".\.venv\Scripts\python.exe")) {
     throw "No venv found. Run .\setup_shotrack.ps1 first."
 }
 
-.\.venv\Scripts\python.exe -m shotrack
+$env:VIRTUAL_ENV = Join-Path $root '.venv'
+$env:Path = (Join-Path $env:VIRTUAL_ENV 'Scripts') + ';' + $env:Path
+$env:TMP = $env:TEMP = Join-Path $root '.tmp'
+.\.venv\Scripts\python.exe -B -m shotrack @args
 exit $LASTEXITCODE
