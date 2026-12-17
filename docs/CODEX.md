@@ -1,5 +1,7 @@
 # ShotRack mit Codex und CLI verwenden
 
+Für den Zugriff aus Hyper-V gibt es eine [Projektverwaltung mit getrennten Importordnern](VM-PROJEKTE.md).
+
 Die Automatisierung läuft aus dem Quellordner mit dessen Python-Umgebung. Die portable Desktop-Anwendung funktioniert eigenständig. Die nachfolgenden Befehle setzen im Host-Projektordner an. Für die virtuelle Maschine gibt es eine [eigene Testanleitung](HYPER-V.md).
 
 ## Ohne Benutzeroberfläche lesen

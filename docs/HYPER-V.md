@@ -1,5 +1,7 @@
 # ShotRack aus Hyper-V testen
 
+Nach dem erfolgreichen Demotest geht es mit der [Freigabe eigener Projekte und dem Medienimport aus der VM](VM-PROJEKTE.md) weiter.
+
 Der Host stellt ein isoliertes Testprojekt über HTTPS bereit. Die Datenbank und die Medien bleiben auf dem Host. Der Gast nutzt Python 3.12 oder neuer mit Standardbibliothek. Ein eigener Gastzugang zu GitHub oder ein installiertes ShotRack im Gast ist dafür unnötig.
 
 ## 1. IP des Gasts ermitteln

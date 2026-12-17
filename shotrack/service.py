@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .db import Database
 from .media import export_report, import_take
+from .outbox import Outbox
 from .storage import take_paths
 from .utils import project_path
 
@@ -23,10 +24,21 @@ class Project:
     root: Path
     write: bool = False
     inbox: Path | None = None
+    guest_inbox: str | None = None
+    metadata: bool = True
+    previews: bool = False
+    outbox: Outbox | None = None
+    allow_import: bool | None = None
 
-    def open(self, write=False):
-        if write and not self.write:
-            raise PermissionError("This project is read-only")
+    @property
+    def can_import(self):
+        # Older CLI and demo configurations opt in with a writable inbox.
+        allowed = self.write if self.allow_import is None else self.allow_import
+        return self.inbox is not None and allowed
+
+    def open(self, write=False, *, importing=False):
+        if write and not (self.can_import if importing else self.write):
+            raise PermissionError("Operation not permitted for this project")
         path = project_path(self.root, "project.db")
         return Database(path, readonly=not write, existing=True)
 
@@ -125,7 +137,9 @@ def _create(db, scene_number, entries):
 def execute(project: Project, action: str, **args):
     if action not in READ + WRITE:
         raise ValueError("Unknown command")
-    with closing(project.open(action in WRITE)) as db:
+    if action in READ and not project.metadata:
+        raise PermissionError("Metadata not shared")
+    with closing(project.open(action in WRITE, importing=action == "import_take")) as db:
         root = project.root
         if action in READ:
             db.conn.execute("BEGIN")
@@ -146,18 +160,21 @@ def execute(project: Project, action: str, **args):
                 db.add_comment(take.id, body)
             return {"take_id": take.id, "added": True}
         if action == "import_take":
-            if project.inbox is None:
-                raise PermissionError("No inbox configured")
             names = [args["media"]]
             if args.get("workflow"):
                 names.append(args["workflow"])
+            # The guest can replace directories in a writable share after startup.
+            if project.inbox.resolve(strict=True) != project.inbox.absolute():
+                raise ValueError("Import inbox changed. Check the host.")
             paths = [project_path(project.inbox, name) for name in names]
             if not all(p and p.is_file() for p in paths):
                 raise ValueError("Inbox file not found")
             scene = _scene(db, args["scene"])
             shot = _shot(db, scene, args["shot"])
-            return asdict(import_take(db, root, shot, scene.number, paths,
-                                      args.get("model", ""), args.get("prompt", "")))
+            take = import_take(db, root, shot, scene.number, paths,
+                               args.get("model", ""), args.get("prompt", ""))
+            return asdict(take) if project.metadata else {"id": take.id}
         if args.get("mode", "rename") not in {"rename", "skip"}:
             raise ValueError("Choose rename or skip")
-        return asdict(export_report(db, root, args.get("mode", "rename")))
+        report = asdict(export_report(db, root, args.get("mode", "rename")))
+        return report if project.metadata else {key: len(rows) for key, rows in report.items()}
