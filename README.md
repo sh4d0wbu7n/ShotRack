@@ -2,6 +2,8 @@
 
 ShotRack is a local Windows desktop app for managing AI-generated image, video, and audio takes.
 
+The source checkout also includes a [Hyper-V project manager](docs/VM-PROJEKTE.md). Run `START_SHOTRACK_SERVER.cmd` to select existing projects for Codex, set permissions and configure per-project media inboxes. This addition is separate from the v0.2.0 portable release.
+
 ## Changes in 0.2.0
 
 - Managed media moves and SQLite changes roll back together on handled errors. Only registered assets are removed. Check the [recovery notes](docs/CODEX.md) before cleaning interrupted operations.

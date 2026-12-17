@@ -23,6 +23,7 @@ class Project:
     root: Path
     write: bool = False
     inbox: Path | None = None
+    guest_inbox: str | None = None
 
     def open(self, write=False):
         if write and not self.write:
@@ -125,6 +126,8 @@ def _create(db, scene_number, entries):
 def execute(project: Project, action: str, **args):
     if action not in READ + WRITE:
         raise ValueError("Unknown command")
+    if action == "import_take" and project.inbox is None:
+        raise PermissionError("No inbox configured")
     with closing(project.open(action in WRITE)) as db:
         root = project.root
         if action in READ:
@@ -146,11 +149,12 @@ def execute(project: Project, action: str, **args):
                 db.add_comment(take.id, body)
             return {"take_id": take.id, "added": True}
         if action == "import_take":
-            if project.inbox is None:
-                raise PermissionError("No inbox configured")
             names = [args["media"]]
             if args.get("workflow"):
                 names.append(args["workflow"])
+            # The guest can replace directories in a writable share after startup.
+            if project.inbox.resolve(strict=True) != project.inbox.absolute():
+                raise ValueError("Import inbox changed. Check the host.")
             paths = [project_path(project.inbox, name) for name in names]
             if not all(p and p.is_file() for p in paths):
                 raise ValueError("Inbox file not found")

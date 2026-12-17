@@ -4,8 +4,9 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Iterable
+from urllib.parse import quote
 
 
 STATUSES = [
@@ -67,6 +68,14 @@ class CanvasPlacement:
     height: float
 
 
+def sqlite_uri(path: PurePath, mode: str) -> str:
+    # A mapped drive may resolve to a UNC path. SQLite normally rejects
+    # file://server/share, so encode the native path without a URI authority.
+    if isinstance(path, PureWindowsPath) and path.drive.startswith("\\\\"):
+        return "file:" + quote(str(path), safe="") + "?mode=" + mode
+    return path.as_uri() + "?mode=" + mode
+
+
 class Database:
     def __init__(self, db_path: Path, *, readonly: bool = False, existing: bool = False) -> None:
         self.db_path = db_path.resolve()
@@ -75,7 +84,7 @@ class Database:
         if (existing or readonly) and is_new:
             raise FileNotFoundError("No project.db in the selected folder")
         mode = "ro" if readonly else ("rwc" if is_new else "rw")
-        self.conn = sqlite3.connect(self.db_path.as_uri() + "?mode=" + mode, uri=True,
+        self.conn = sqlite3.connect(sqlite_uri(self.db_path, mode), uri=True,
                                     isolation_level=None, timeout=3)
         self.conn.row_factory = sqlite3.Row
         try:

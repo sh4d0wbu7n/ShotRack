@@ -48,9 +48,15 @@ def build_server(projects, host="127.0.0.1", port=8765):
 
     @server.tool(annotations=read)
     def list_projects():
-        """List configured projects and available permissions."""
-        return [{"project": name, "write": entry.write, "import": bool(entry.write and entry.inbox)}
-                for name, entry in projects.items()]
+        """List aliases, permissions and the guest folder for staging imports, if available."""
+        result = []
+        for name, entry in projects.items():
+            imports = bool(entry.write and entry.inbox)
+            data = {"project": name, "write": entry.write, "import": imports}
+            if imports and entry.guest_inbox:
+                data["guest_inbox"] = entry.guest_inbox
+            result.append(data)
+        return result
 
     @server.tool(annotations=read)
     def list_scenes(project: str):
@@ -104,7 +110,8 @@ def build_server(projects, host="127.0.0.1", port=8765):
         @server.tool()
         def import_take(project: str, scene: int, shot: int, media: str,
                         workflow: str | None = None, model: str = "", prompt: str = ""):
-            """Copy media from the configured host inbox. Use relative filenames only."""
+            """Copy one take from the project's inbox. Stage files in guest_inbox first if
+            listed. Use relative filenames only. A second call creates another take."""
             return call(project, "import_take", scene=scene, shot=shot, media=media,
                         workflow=workflow, model=model, prompt=prompt)
 
@@ -136,6 +143,24 @@ def protected_app(server, token: str, client_ip: str):
     return authenticated
 
 
+def guest_address(address: str) -> str:
+    ip = IPv4Address(address)
+    if str(ip).rsplit(".", 1)[0] != "192.168.250" or int(ip) % 256 not in range(2, 255):
+        raise ValueError("Specify the guest address on AI-Agent-NAT")
+    return str(ip)
+
+
+def https_server(server, host, port, client_ip, token_file, cert, key):
+    import uvicorn
+    if host == "192.168.250.1":
+        guest_address(client_ip)
+    app = protected_app(server, token_file.read_text(encoding="ascii").strip(), str(client_ip))
+    return uvicorn.Server(uvicorn.Config(
+        app, host=host, port=port, ssl_certfile=str(cert), ssl_keyfile=str(key),
+        proxy_headers=False, access_log=False, ws="none", timeout_keep_alive=10,
+        limit_concurrency=20, log_config=None))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -156,14 +181,11 @@ def main():
         return 0
     if not all((args.cert, args.key, args.token_file, args.client_ip)):
         parser.error("HTTPS requires --cert --key --token-file --client-ip")
-    if args.host == "192.168.250.1" and (str(args.client_ip).rsplit(".", 1)[0] != "192.168.250"
-                                         or int(args.client_ip) % 256 not in range(2, 255)):
-        parser.error("Specify the guest address on AI-Agent-NAT")
-    import uvicorn
-    app = protected_app(server, args.token_file.read_text(encoding="ascii").strip(), str(args.client_ip))
-    uvicorn.run(app, host=args.host, port=args.port, ssl_certfile=str(args.cert),
-                ssl_keyfile=str(args.key), proxy_headers=False, access_log=False,
-                ws="none", timeout_keep_alive=10, limit_concurrency=20)
+    try:
+        https_server(server, args.host, args.port, str(args.client_ip),
+                     args.token_file, args.cert, args.key).run()
+    except ValueError as exc:
+        parser.error(str(exc))
     return 0
 
 
