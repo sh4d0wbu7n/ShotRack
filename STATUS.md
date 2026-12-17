@@ -1,6 +1,6 @@
 # ShotRack 0.2.0
 
-Development branch `codex/shotrack-0.2.0` from v0.0.8 (f5bbcbc), tracked by [draft PR #7](https://github.com/sh4d0wbu7n/ShotRack/pull/7) and [request #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6). The milestones below are delivered together on this branch. No merge or release authorized.
+[ShotRack v0.2.0](https://github.com/sh4d0wbu7n/ShotRack/releases/tag/v0.2.0) brings together the milestones below. It builds on v0.0.8 (f5bbcbc) through [PR #7](https://github.com/sh4d0wbu7n/ShotRack/pull/7) and implements [request #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6).
 
 | Planned milestone | Implemented |
 | --- | --- |
@@ -19,5 +19,6 @@ Development branch `codex/shotrack-0.2.0` from v0.0.8 (f5bbcbc), tracked by [dra
 - 2026-12-17 — the guest created shot 25 (ID 2, VM-Test) in demo scene 1. The user confirmed automatic refresh in the host GUI. A read-only host check confirmed shots 10 and 25, no takes in shot 25, and clean diagnostics. On an isolated copy, local MCP calls rejected duplicate number 25 and imported sample.png as take 1 with matching file bytes, thumbnail and metadata.
 - 2026-12-17 — Codex Desktop in the guest triggered an import of sample.png from the host inbox. Read-only host verification found exactly one take (ID 2, take 1) in shot 25 including the bin. The 128×72 PNG matched the source byte for byte, the 320×180 JPEG matched the reference preview, and metadata, media paths and diagnostics passed.
 - 2026-12-17 — **Hyper-V demo checks passed.** The guest reported `Error executing tool create_shot: Duplicate number or invalid reference` for a second attempt at shot 25. A read-only host check confirmed exactly shots 10 and 25, the original shot description, one unchanged take with matching ID, timestamp, metadata, PNG digest and preview, and clean diagnostics.
-- **Handoff** — the user controls the foreground demo server. Stop it or restart it read-only after testing. Keep PR #7 in draft pending review. Do not configure Hyper-V, global Codex settings or Windows Firewall on the user's behalf without a new instruction.
+- **Windows release** — extract the complete `ShotRack-0.2.0-windows-portable.zip` archive. Launch `ShotRack-0.2.0.exe` with its `_internal` folder beside it. The CLI and optional MCP server use the source checkout. The release tag identifies the merge commit of PR #7.
+- **Handoff** — the user controls the foreground demo server. Stop it or restart it read-only after testing. Do not configure Hyper-V, global Codex settings or Windows Firewall on the user's behalf without a new instruction.
 - On unexpected termination, inspect `.shotrack-work` and diagnostics before editing. Interrupted operations need manual reconciliation. Generation pipeline integrations remain out of scope.
