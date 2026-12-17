@@ -8,16 +8,44 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, Qt, QThread, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QStackedWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .shares import Entry, INBOX, MODES, Settings, check_project
+from .outbox import LEDGER, OUTBOX, cleanup
+from .shares import Entry, INBOX, RETENTION, Settings, check_project
 from .utils import snake_case
 
 LOCAL = Path(__file__).resolve().parents[1] / ".local"
 HOST, PORT = "192.168.250.1", 8765
+
+
+RIGHTS = (
+    ("enabled", "Aktiv", "Alle gewählten Rechte ein- oder ausschalten"),
+    ("metadata", "Metadaten", "Szenen, Shots, Takes, Prompts und Diagnose lesen"),
+    ("previews", "Vorschau", "Thumbnails und verkleinerte Videobilder direkt abrufen"),
+    ("originals", "Originale", "Originalmedien, Workflow-PNG und Videobilder in voller Auflösung kopieren"),
+    ("edit", "Bearbeiten", "Shots und Kommentare anlegen und freigegebene Takes exportieren"),
+    ("imports", "Import", "Takes aus der Inbox hinzufügen"),
+)
+
+
+class Cleaner(QThread):
+    def __init__(self, ledger):
+        super().__init__()
+        self.ledger = ledger
+        self.recover = True
+        self.notice = ""
+
+    def run(self):
+        try:
+            waiting = cleanup(self.ledger, recover=self.recover)
+            self.notice = f"Bereinigung ausstehend für {waiting} Datei(en)" if waiting else ""
+        except (sqlite3.Error, OSError):
+            self.notice = "Outbox-Protokoll prüfen"
+        finally:
+            self.recover = False
 
 
 class ServerThread(QThread):
@@ -38,7 +66,7 @@ class ServerThread(QThread):
             credentials = [self.kit / name for name in ("token.txt", "server.pem", "server.key")]
             if not all(path.is_file() for path in credentials):
                 raise ValueError("Zugangsdaten fehlen. Zuerst den Hyper-V-Demotest einrichten.")
-            projects = self.settings.projects()
+            projects = self.settings.projects(self.kit.parent / LEDGER)
             mcp = build_server(projects, HOST, PORT)
             self.server = https_server(mcp, HOST, PORT, guest, *credentials)
             if not self.isInterruptionRequested():
@@ -64,7 +92,7 @@ class Manager(QWidget):
         self.worker = None
         self.closing = False
         self.setWindowTitle("ShotRack  ·  Codex in Hyper-V")
-        self.resize(1060, 530)
+        self.resize(1120, 560)
         self.setMinimumSize(900, 420)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
@@ -91,20 +119,24 @@ class Manager(QWidget):
         connections.addWidget(QLabel("Hostordner für S:"))
         self.share = QLineEdit(self.settings.share)
         self.share.setReadOnly(True)
-        self.share.setPlaceholderText("Nur für Medienimporte erforderlich")
+        self.share.setPlaceholderText("Für Originale und Importe erforderlich")
         connections.addWidget(self.share, 1)
         browse = QPushButton("Auswählen…")
         browse.clicked.connect(self.choose_share)
         connections.addWidget(browse)
         edit.addLayout(connections)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Alias", "Projektordner am Host", "Zugriff", "Importordner in der VM"])
+        self.table = QTableWidget(0, 2 + len(RIGHTS))
+        self.table.setHorizontalHeaderLabels(["Alias", "Projektordner am Host", *[r[1] for r in RIGHTS]])
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for column, width in ((0, 150), (2, 185), (3, 268)):
-            self.table.setColumnWidth(column, width)
+        self.table.setColumnWidth(0, 145)
+        for column, (_, title, hint) in enumerate(RIGHTS, 2):
+            header = self.table.horizontalHeaderItem(column)
+            header.setTextAlignment(Qt.AlignCenter)
+            header.setToolTip(hint)
+            self.table.setColumnWidth(column, max(68, self.fontMetrics().horizontalAdvance(title) + 32))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -131,6 +163,18 @@ class Manager(QWidget):
         self.count = QLabel()
         buttons.addWidget(self.count)
         edit.addLayout(buttons)
+        expiration = QHBoxLayout()
+        expiration.addWidget(QLabel("Outbox-Kopien entfernen nach"))
+        self.retention = QComboBox()
+        for minutes, label in RETENTION.items():
+            self.retention.addItem(label, minutes)
+        self.retention.setCurrentIndex(self.retention.findData(self.settings.retention_minutes))
+        self.retention.currentIndexChanged.connect(self.change_retention)
+        expiration.addWidget(self.retention)
+        expiration.addStretch()
+        self.notice = QLabel()
+        expiration.addWidget(self.notice)
+        edit.addLayout(expiration)
         layout.addWidget(self.editor, 1)
         footer = QHBoxLayout()
         hint = QLabel(f"HTTPS   {HOST}:{PORT}   ·   Zugriff nur für die angegebene VM\n"
@@ -146,6 +190,24 @@ class Manager(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_started)
         self.populate()
+        self.cleaner = Cleaner(local / LEDGER)
+        self.cleaner.finished.connect(self.show_cleanup_notice)
+        self.sweep = QTimer(self)
+        self.sweep.timeout.connect(self.cleaner.start)
+        self.sweep.start(60_000)
+        if self.cleaner.ledger.is_file():
+            self.cleaner.start()
+        else:
+            self.cleaner.recover = False
+
+    def show_cleanup_notice(self):
+        self.notice.setText(self.cleaner.notice)
+
+    def change_retention(self):
+        if not self.save(retention_minutes=self.retention.currentData()):
+            self.retention.blockSignals(True)
+            self.retention.setCurrentIndex(self.retention.findData(self.settings.retention_minutes))
+            self.retention.blockSignals(False)
 
     def save(self, **changes):
         settings = replace(self.settings, **changes)
@@ -203,13 +265,19 @@ class Manager(QWidget):
         for row, item in enumerate(self.settings.entries):
             self.cell(row, 0, item.alias)
             self.cell(row, 1, item.root)
-            self.cell(row, 3, item.guest_inbox or "—")
-            menu = QComboBox()
-            for mode, label in MODES.items():
-                menu.addItem(label, mode)
-            menu.setCurrentIndex(menu.findData(item.mode))
-            menu.currentIndexChanged.connect(lambda _, r=row: self.change_mode(r))
-            self.table.setCellWidget(row, 2, menu)
+            for column, (key, title, hint) in enumerate(RIGHTS, 2):
+                holder = QWidget()
+                holder.setObjectName("permissionCell")
+                box = QCheckBox()
+                box.setAccessibleName(f"{item.alias} – {title}")
+                box.setToolTip(hint)
+                box.setChecked(getattr(item, key))
+                box.setEnabled(key == "enabled" or item.enabled)
+                box.toggled.connect(lambda checked, r=row, k=key: self.change_right(r, k, checked))
+                center = QHBoxLayout(holder)
+                center.setContentsMargins(0, 0, 0, 0)
+                center.addWidget(box, 0, Qt.AlignCenter)
+                self.table.setCellWidget(row, column, holder)
         self.stack.setCurrentIndex(0 if self.settings.entries else 1)
         if self.settings.entries:
             self.table.selectRow(0)
@@ -221,21 +289,27 @@ class Manager(QWidget):
         cell.setToolTip(value)
         self.table.setItem(row, column, cell)
 
-    def change_mode(self, row):
-        menu = self.table.cellWidget(row, 2)
+    def checkbox(self, row, key):
+        column = next(i for i, right in enumerate(RIGHTS, 2) if right[0] == key)
+        return self.table.cellWidget(row, column).findChild(QCheckBox)
+
+    def change_right(self, row, key, checked):
         items = self.settings.entries.copy()
-        items[row] = replace(items[row], mode=menu.currentData())
+        items[row] = replace(items[row], **{key: checked})
         if self.save(entries=items):
-            self.cell(row, 3, items[row].guest_inbox or "—")
+            if key == "enabled":
+                for field, _, _ in RIGHTS[1:]:
+                    self.checkbox(row, field).setEnabled(checked)
             self.table.selectRow(row)
             self.update_count()
         else:
-            menu.blockSignals(True)
-            menu.setCurrentIndex(menu.findData(self.settings.entries[row].mode))
-            menu.blockSignals(False)
+            box = self.checkbox(row, key)
+            box.blockSignals(True)
+            box.setChecked(not checked)
+            box.blockSignals(False)
 
     def update_count(self):
-        active = [item for item in self.settings.entries if item.mode != "off"]
+        active = [item for item in self.settings.entries if item.active]
         self.count.setText(f"{len(active)} aktiv   ·   {sum(item.writable for item in active)} mit Schreibzugriff")
         self.toggle.setEnabled(bool(active))
 
@@ -247,21 +321,29 @@ class Manager(QWidget):
             self.worker.stop()
             return
         self.save_ip()
-        writes = [item.alias for item in self.settings.entries if item.writable]
-        if writes:
-            message = ("Schreibzugriff für " + ", ".join(writes) +
-                       "\n\nCodex darf Shots und Kommentare anlegen und freigegebene Takes exportieren."
-                       "\nSQLite auf dem NAS kann bei Verbindungs- oder Sperrfehlern beschädigt werden. "
-                       "Sicherung prüfen und andere Bearbeiter schließen.")
-            if any(item.mode == "import" for item in self.settings.entries):
-                if not self.settings.share:
-                    QMessageBox.warning(self, "Import", "Zuerst den Hostordner für S: auswählen.")
-                    return
-                message += (f"\n\nFür Importe werden Unterordner in {Path(self.settings.share) / INBOX} "
-                            "angelegt oder wiederverwendet. Importe erzeugen neue Takes.")
-            if QMessageBox.warning(self, "Schreibzugriff aktivieren?", message,
-                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
+        active = [item for item in self.settings.entries if item.active]
+        edit = [item.alias for item in active if item.edit]
+        imports = [item.alias for item in active if item.imports]
+        originals = [item.alias for item in active if item.originals]
+        if (imports or originals) and not self.settings.share:
+            QMessageBox.warning(self, "Medienaustausch", "Zuerst den Hostordner für S: auswählen.")
+            return
+        notes = []
+        if edit:
+            notes.append("Bearbeiten – " + ", ".join(edit))
+        if imports:
+            notes.append("Neue Takes importieren – " + ", ".join(imports) +
+                         f"\nQuelle im Ordner {Path(self.settings.share) / INBOX}")
+        if edit or imports:
+            notes.append("Vor Schreibzugriffen auf dem NAS Sicherung prüfen und parallele Bearbeitung "
+                         "beenden. Verbindungs- oder Sperrfehler können SQLite-Daten beschädigen.")
+        if originals:
+            notes.append("Originale abrufen – " + ", ".join(originals) +
+                         f"\nKopien in {Path(self.settings.share) / OUTBOX} sind auf der Freigabe sichtbar. "
+                         f"Aufbewahrung für neue Kopien – {self.retention.currentText()}.")
+        if notes and QMessageBox.warning(self, "Freigaben aktivieren?", "\n\n".join(notes),
+                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self.editor.setEnabled(False)
         self.toggle.setText("Server stoppen")
         self.status.setText("Projekte werden geprüft …")
@@ -296,6 +378,8 @@ class Manager(QWidget):
             self.toggle_server()
             event.ignore()
         else:
+            self.sweep.stop()
+            self.cleaner.wait()
             event.accept()
 
 
@@ -309,7 +393,12 @@ def main():
         QTableWidget, QLabel#empty {background: #151a22; alternate-background-color: #202734;
             border: 1px solid #364153; border-radius: 6px; selection-background-color: #284862}
         QTableWidget::item {padding: 0 6px}
-        QTableWidget QComboBox {margin: 4px 2px}
+        QWidget#permissionCell, QCheckBox {background: transparent}
+        QCheckBox::indicator {width: 17px; height: 17px}
+        QCheckBox::indicator:unchecked {background: #151a22; border: 1px solid #687991; border-radius: 4px}
+        QCheckBox::indicator:checked {image: url("CHECK_ICON"); background: #205a52;
+            border: 1px solid #79ddc3; border-radius: 4px}
+        QCheckBox::indicator:disabled {background: #283241; border-color: #39475c}
         QHeaderView::section {background: #283241; border: 0; padding: 8px; font-weight: 600}
         QPushButton, QComboBox, QLineEdit {background: #2b3646; padding: 7px;
             border: 1px solid #46546a; border-radius: 5px}
@@ -318,7 +407,7 @@ def main():
         QPushButton#primary:hover {background: #a4ead9}
         QPushButton:disabled, QPushButton#primary:disabled {background: #252e3c; color: #8996a9}
         QToolTip {color: #151a22; background: #e6ecf5}
-    """)
+    """.replace("CHECK_ICON", Path(__file__).with_name("check.svg").as_posix()))
     LOCAL.mkdir(exist_ok=True)
     lock = QLockFile(str(LOCAL / "manager.lock"))
     if not lock.tryLock(0):

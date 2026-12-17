@@ -1,11 +1,13 @@
 # ShotRack
 
-## In development · Hyper-V project manager
+## In development · [PR #8](https://github.com/sh4d0wbu7n/ShotRack/pull/8) · Hyper-V project manager
 
 - 2026-12-17 — Branch `codex/shotrack-project-manager` adds [host-side project selection](docs/VM-PROJEKTE.md) through `START_SHOTRACK_SERVER.cmd`. The user chooses each existing database, including newly created desktop projects. The manager starts offline. Each alias can be disabled or shared for reading, writing or writing with imports. Private settings under `.local` stay out of version control. The demo remains separate.
-- The host reuses the established TLS and token credentials. The VM stages media in a shared subfolder per alias. `list_projects` reports its guest path. Files are copied only on `import_take`. A repeat call creates a new take. No pipeline automation or changes to the released archive.
+- The host reuses the established TLS and token credentials. The VM stages imports in a shared subfolder per alias. A repeat `import_take` call creates a new take. No pipeline automation or changes to the released archive.
+- 2026-12-17 — Metadata, preview, original, editing and import access are now independent. Old grants are preserved without enabling media retrieval. The manager adds `get_thumbnail`, `get_media`, `get_workflow` and `get_video_frames`. Frames use host FFmpeg. Guest copies carry a SHA-256 digest and expire after 24 hours by default. Keep the private ledger under `.local`. Cleanup runs at manager startup and every minute while open, including when the server is stopped. Revoking a grant leaves previous copies on their original schedule.
 - Validation on Windows in the project .venv — 47 tests passed. This includes Qt lifecycle and rights changes, TLS over loopback, project isolation, 3/4-digit scene imports, WAL and pending-work checks, escaped UNC strings and a native Windows extended local path. The Python windowed interpreter also opened and closed the manager and passed the loopback import test.
-- Pending manual test by the user — connect from the real VM, verify a read-only alias, then stage a file on the existing share and import once into a disposable project copy. Verify mapped NAS access separately. Windows UNC parsing tests do not establish SMB locking or durability. Prefer a local working copy. See the [SQLite network guidance](https://www.sqlite.org/useovernet.html).
+- Follow-up validation — all 57 tests passed on Windows in the project .venv, including independent access, all four retrieval tools via TLS loopback, JPEG and PNG frame checks, concurrent copies, expiry, retry and recovery. The windowed interpreter passed the updated TLS and restart tests. In a separate real-time check the open manager removed a one-minute copy after 60 seconds and preserved an unrelated file and the source.
+- Pending manual test by the user — follow the [VM checklist](docs/VM-PROJEKTE.md#gemeinsamer-test-mit-einer-projektkopie) on a disposable project copy. Verify mapped NAS access separately. Windows UNC parsing tests do not establish SMB locking or durability. Prefer a local working copy. See the [SQLite network guidance](https://www.sqlite.org/useovernet.html).
 
 ## Released 0.2.0
 
