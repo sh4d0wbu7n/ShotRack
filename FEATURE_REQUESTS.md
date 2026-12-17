@@ -3,7 +3,7 @@
 ## Shots durch Codex ohne Computer-Use anlegen
 
 - Erfasst: 2026-10-08
-- Status in 0.2.0 – auf dem Entwicklungsbranch umgesetzt. Lesetest mit Codex Desktop in der Hyper-V-VM erfolgreich, Schreibtest ausstehend.
+- Status in 0.2.0 – Codex Desktop in der Hyper-V-VM hat Shot 25 angelegt. Die Oberfläche auf dem Host hat den Shot automatisch angezeigt. Der Duplikattest aus der VM steht noch aus.
 - GitHub: [Issue #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6)
 
 ### Wunsch
