@@ -3,7 +3,7 @@
 ## Shots durch Codex ohne Computer-Use anlegen
 
 - Erfasst: 2026-10-08
-- Status in 0.2.0 – umgesetzt auf dem Entwicklungsbranch, Gasttest ausstehend.
+- Status in 0.2.0 – auf dem Entwicklungsbranch umgesetzt. Lesetest mit Codex Desktop in der Hyper-V-VM erfolgreich, Schreibtest ausstehend.
 - GitHub: [Issue #6](https://github.com/sh4d0wbu7n/ShotRack/issues/6)
 
 ### Wunsch
